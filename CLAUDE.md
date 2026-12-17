@@ -25,9 +25,11 @@ openpyxl / Pillow / python-docx 都是 optional import，缺套件時對應功�
 ### 核心資料模型：座位(seats) 和名冊(roster) 分開
 每個 `ClassBlock`(一間教室 = 一個班)同時有兩份資料：
 - `roster[64]`：**這個班的學生身分**，包括 seatNo、name、gender，以及個人規則 `stay_home`、`separate_room`、`avoid_with`(5 碼代號清單)、`is_international`。
-- `seats[64]`：**這間教室的實體座位**，存 `{"enabled": bool, "assigned": {"g","c","idx"} | None}`。`assigned` 指向任意班級的 roster，所以混班時教室 A 的座位可以指到 B 班的學生。
+- `seats[64]`：**這間教室的實體座位**，存 `{"enabled": bool, "blocked": bool, "assigned": {"g","c","idx"} | None}`。`assigned` 指向任意班級的 roster，所以混班時教室 A 的座位可以指到 B 班的學生。
 
 要拿到學生就用 `App.student_of(assigned)`。
+
+`blocked` 是保留空位(淺藍)：座位存在、Word 會畫出空格，但不排人。**判斷能不能坐人、容量多少一律用 `seat_usable(seat)`，不要只看 `enabled`**。
 
 名冊的 `removed` 是 `None` 或 `{"room","time"}`(右鍵「移除此人」)。移除時**姓名保留**、只清座位；`rollable_indices()` 會排除他們。單獨載入座位表/規則表後要呼叫 `_clear_removed_from_seats()`，載回整個資料夾時要等全部還原完才呼叫。
 

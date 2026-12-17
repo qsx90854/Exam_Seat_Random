@@ -91,12 +91,20 @@ TEXT_BLUE = "#000000"  # 座位格文字顏色，原本是藍色，改成黑色�
 CELL_BG_ON = "white"
 INTL_HIGHLIGHT_BG = "#fde68a"  # 勾選「標示國際組座位」時，國際組學生座位的底色
 CELL_BG_OFF = "#e5e7eb"
+# 保留空位：座位存在，但骰座位時不排人。只有螢幕上是淺藍色，匯出 Word 時畫成一般的白色空格。
+SEAT_BLOCKED_BG = "#bfdbfe"
 SHOW_RESET_BUTTON = False  # 「還原」按鈕先隱藏，暫時用不到；要恢復顯示改成 True 即可
 
 
 CELL_W, CELL_H = 76, 44
 GRID_PAD = 1  # 座位畫布四周的留白，避免最外圈的框線被裁掉
 UNDO_LIMIT = 50  # 「復原上一動」最多記幾步；每一步都是一份完整快照，不設上限記憶體會一直長大
+
+
+def seat_usable(seat):
+    """這個座位骰座位時能不能排人：有勾選、而且不是保留空位。凡是要決定「人可以坐哪、
+    教室坐得下幾個人」都要用這個判斷，只看 enabled 會把人排進保留空位。"""
+    return seat["enabled"] and not seat["blocked"]
 
 
 class ClassBlock:
@@ -115,7 +123,11 @@ class ClassBlock:
 
         # 座位(物理位置)：是否啟用、目前指派的學生({"g":年級,"c":班級,"idx":名冊索引}，None = 尚未排定)
         # 預設每個座位指向「自己班級」同序號的名冊，等於沒有混班。
-        self.seats = [{"enabled": True, "assigned": {"g": grade_idx, "c": class_idx, "idx": i}} for i in range(TOTAL)]
+        # blocked = 保留空位(淺藍)：座位存在、匯出 Word 會畫出空格，但骰座位時不排人。
+        self.seats = [
+            {"enabled": True, "blocked": False, "assigned": {"g": grade_idx, "c": class_idx, "idx": i}}
+            for i in range(TOTAL)
+        ]
         # 名冊(學生身分)：座號固定 1~64、姓名可編輯；性別從 Excel 匯入時一併帶入，
         # 只用來給「匯出骰完教室名單」標性別代碼，UI 不提供編輯。
         # 個人規則：
@@ -272,13 +284,22 @@ class ClassBlock:
         c, r = (event.x - GRID_PAD) // CELL_W, (event.y - GRID_PAD) // CELL_H
         if 0 <= r < ROWS and 0 <= c < COLS:
             i = r * COLS + c
-            self.seats[i]["enabled"] = not self.seats[i]["enabled"]
+            seat = self.seats[i]
+            if self.app.block_mode_var.get():
+                # 標記保留空位模式：點一下變淺藍，再點一下恢復一般座位。
+                seat["blocked"] = not seat["blocked"]
+                seat["enabled"] = True
+                action = "標記保留空位" if seat["blocked"] else "取消保留空位"
+            else:
+                seat["enabled"] = not seat["enabled"]
+                seat["blocked"] = False
+                action = "開啟座位" if seat["enabled"] else "關閉座位"
             self.refresh_cell(i)
             self.update_count_label()
             room_popup = getattr(self.app, "room_popup", None)
             if room_popup is not None:
                 room_popup.refresh_feasible_count()
-            self.app.commit(f"{'開啟' if self.seats[i]['enabled'] else '關閉'}{self.room_name()}座位")
+            self.app.commit(f"{self.room_name()}{action}")
 
     def _on_canvas_right_click(self, event):
         c, r = (event.x - GRID_PAD) // CELL_W, (event.y - GRID_PAD) // CELL_H
@@ -395,6 +416,8 @@ class ClassBlock:
             and student.get("is_international", False) and self.app.highlight_intl_var.get()
         )
         bg = INTL_HIGHLIGHT_BG if highlight else (CELL_BG_ON if enabled else CELL_BG_OFF)
+        if seat["blocked"] and not self.app.print_mode:
+            bg = SEAT_BLOCKED_BG
         fg = TEXT_BLUE if enabled else "#4b5563"
 
         # 列印模式(匯出 Word 截圖時)：沒坐人的座位裡面全白；有勾選的留外框，
@@ -423,7 +446,9 @@ class ClassBlock:
     def seats_to_dict(self):
         return {
             "classLabel": self.class_label_text,
-            "seats": [{"enabled": s["enabled"], "assigned": s["assigned"]} for s in self.seats],
+            "seats": [
+                {"enabled": s["enabled"], "blocked": s["blocked"], "assigned": s["assigned"]} for s in self.seats
+            ],
         }
 
     def seats_from_dict(self, data):
@@ -441,6 +466,8 @@ class ClassBlock:
             raise ValueError("座位資料筆數需為 64。")
         for i, d in enumerate(seat_list):
             self.seats[i]["enabled"] = bool(d.get("enabled", True))
+            # 舊版座位表沒有 blocked，當作沒有保留空位。
+            self.seats[i]["blocked"] = bool(d.get("blocked", False)) and self.seats[i]["enabled"]
             assigned = d.get("assigned")
             if isinstance(assigned, int):
                 # 舊版格式：assigned 直接存名冊索引，一律代表「自己班級」。
@@ -1120,7 +1147,7 @@ class App:
         return {
             "grade_labels": [v.get() for v in self.grade_labels],
             "class_labels": [b.class_label_text for b in blocks],
-            "seats": [[(s["enabled"], s["assigned"]) for s in b.seats] for b in blocks],
+            "seats": [[(s["enabled"], s["blocked"], s["assigned"]) for s in b.seats] for b in blocks],
             "rosters": [b.roster_to_dict() for b in blocks],
             "room_configs": {k: dict(v) for k, v in self.room_configs.items()},
             "last_match": dict(self.room_popup.last_match),
@@ -1136,8 +1163,8 @@ class App:
         for n, block in enumerate(blocks):
             block.class_label_text = state["class_labels"][n]
             block.class_label.configure(text=block.class_label_text)
-            for seat, (enabled, assigned) in zip(block.seats, state["seats"][n]):
-                seat["enabled"], seat["assigned"] = enabled, assigned
+            for seat, (enabled, blocked, assigned) in zip(block.seats, state["seats"][n]):
+                seat["enabled"], seat["blocked"], seat["assigned"] = enabled, blocked, assigned
             for r, old in zip(block.roster, state["rosters"][n]):
                 r.clear()
                 r.update(old)
@@ -1282,7 +1309,8 @@ class App:
             prompt = "輸入要跟他交換位置的人的 5 碼代號(年級+班級+座號，例如 70101)，\n會無視所有規則直接交換："
         else:
             win.title("移動到空位")
-            header = f"目前座位：{self.grade_labels[block.grade_idx].get()}{block.class_char}班教室的空位"
+            blocked = block.seats[pos]["blocked"]
+            header = f"目前座位：{block.room_name()}教室的{'保留空位' if blocked else '空位'}"
             prompt = ("輸入要移到這個空位的人的 5 碼代號(年級+班級+座號，例如 70101)，\n"
                       "會無視所有規則直接移動，他原本的座位會空出來：")
 
@@ -1374,7 +1402,11 @@ class App:
                 win, text="用同一直行的人遞補", font=(FONT_NAME, 9, "bold"), padx=10, pady=8,
             )
             shift_box.pack(padx=16, pady=(0, 10), fill="x")
-            if behind:
+            if blocked:
+                tk.Label(
+                    shift_box, text="這是保留空位，後面的人不會往前遞補進來。", font=(FONT_NAME, 9), fg="#6b7280",
+                ).pack(anchor="w")
+            elif behind:
                 tk.Button(
                     shift_box, text=f"⬆ 後面 {behind} 個人往前移一格", command=shift_forward,
                     bg="#2563eb", fg="white", activebackground="#3b82f6", relief="flat", cursor="hand2", padx=8,
@@ -1423,17 +1455,17 @@ class App:
 
     @staticmethod
     def _seats_behind(block, pos):
-        """同一直行裡，pos 後面(離講台更遠)有勾選的座位，由前到後。"""
-        return [p for p in range(pos + COLS, TOTAL, COLS) if block.seats[p]["enabled"]]
+        """同一直行裡，pos 後面(離講台更遠)可以坐人的座位，由前到後。"""
+        return [p for p in range(pos + COLS, TOTAL, COLS) if seat_usable(block.seats[p])]
 
     def _people_behind(self, block, pos):
-        """同一直行裡，pos 後面有勾選的座位上坐了幾個人。"""
+        """同一直行裡，pos 後面可以坐人的座位上坐了幾個人。"""
         students = (self.student_of(block.seats[p]["assigned"]) for p in self._seats_behind(block, pos))
         return sum(1 for s in students if s is not None and s["name"].strip())
 
     def _shift_column_forward(self, block, pos):
         """pos 是空位，同一直行後面的人各往前(講台方向)一格。每個人剛好前進一格
-        (跳過沒勾選的座位)，後面原本就有的其他空位相對位置不變。"""
+        (跳過沒勾選的座位和保留空位)，後面原本就有的其他空位相對位置不變。"""
         chain = [pos] + self._seats_behind(block, pos)
         for front, back in zip(chain, chain[1:]):
             block.seats[front]["assigned"] = block.seats[back]["assigned"]
@@ -1451,8 +1483,9 @@ class App:
         who = self._student_label((a["g"], a["c"], a["idx"]))
         note = "\n\n他會移到「被移除學生」分頁，之後可以在空位上按右鍵補回來，或按「復原上一動」。"
         behind = self._people_behind(block, pos)
-        # 後面沒有人、或這個座位本身已經取消勾選(不該再坐人)，就沒有遞補的問題，只確認要不要移除。
-        if behind == 0 or not block.seats[pos]["enabled"]:
+        # 後面沒有人、或這個座位本身不該再坐人(取消勾選、保留空位)，就沒有遞補的問題，
+        # 只確認要不要移除。
+        if behind == 0 or not seat_usable(block.seats[pos]):
             if not messagebox.askokcancel(
                 "移除此人", f"確定要移除 {who} 嗎？{note}", icon="warning", default="cancel", parent=parent_win,
             ):
@@ -1602,7 +1635,7 @@ class App:
         對照 PAIRING_CATALOG)，每一種都附上「缺額」：每一對兩班的學生
         總數比兩間教室的座位總數多出多少，三對加起來(0 代表絕對坐得下)。"""
         classes = self.classes[g]
-        capacity = {c: sum(1 for s in classes[c].seats if s["enabled"]) for c in range(CLASS_COUNT)}
+        capacity = {c: sum(1 for s in classes[c].seats if seat_usable(s)) for c in range(CLASS_COUNT)}
         size = {c: len(classes[c].rollable_indices()) for c in range(CLASS_COUNT)}
 
         results = []
@@ -1716,6 +1749,14 @@ class App:
             bg=PRIMARY_DARK, fg="white", selectcolor="#1d4ed8", activebackground=PRIMARY_DARK,
             activeforeground="white", font=(FONT_NAME, 9),
         ).pack(side="left", padx=(8, 0))
+
+        # 只是切換「點座位」要做什麼，不是資料，所以不放進復原的快照。
+        self.block_mode_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            settings_box, text="點座位標記保留空位(淺藍，不排人)", variable=self.block_mode_var,
+            bg=PRIMARY_DARK, fg="white", selectcolor="#1d4ed8", activebackground=PRIMARY_DARK,
+            activeforeground="white", font=(FONT_NAME, 9), pady=0,
+        ).pack(side="top", anchor="w")
 
         def mk_btn(parent, text, cmd, bg):
             return tk.Button(
@@ -2788,14 +2829,14 @@ class App:
                         seat["assigned"] = None
         for (room_g, room_c), people in rooms.items():
             seats = self.classes[room_g][room_c].seats
-            enabled = [p for p in READING_ORDER if seats[p]["enabled"]]
-            # 目前勾選的座位比 Excel 的人數少：把最前面還沒勾的座位打開到夠坐為止。
-            for p in READING_ORDER:
-                if len(enabled) >= len(people):
-                    break
-                if not seats[p]["enabled"]:
-                    seats[p]["enabled"] = True
-                    enabled.append(p)
+            enabled = [p for p in READING_ORDER if seat_usable(seats[p])]
+            # 目前可以坐的座位比 Excel 的人數少：把最前面還沒勾的座位打開到夠坐為止，
+            # 全部打開還不夠才動用保留空位，不能讓名單上的人沒有座位。
+            spare = [p for p in READING_ORDER if not seats[p]["enabled"]]
+            spare += [p for p in READING_ORDER if seats[p]["blocked"]]
+            for p in spare[:max(0, len(people) - len(enabled))]:
+                seats[p]["enabled"], seats[p]["blocked"] = True, False
+                enabled.append(p)
             enabled.sort(key=READING_ORDER_RANK.get)
             for p, (_seq, (g, c, i)) in zip(enabled, sorted(people)):
                 seats[p]["assigned"] = {"g": g, "c": c, "idx": i}
@@ -3024,7 +3065,7 @@ class App:
         reserved_positions = {}
         for c in range(CLASS_COUNT):
             enabled_sorted = sorted(
-                (i for i, s in enumerate(classes[c].seats) if s["enabled"]),
+                (i for i, s in enumerate(classes[c].seats) if seat_usable(s)),
                 key=lambda p: READING_ORDER_RANK[p],
             )
             k = min(len(intl_pool[c]), len(enabled_sorted))
@@ -3035,13 +3076,13 @@ class App:
             reserved = reserved_positions[c]
             return [
                 r * COLS + col for r in range(ROWS) for col in cols
-                if block.seats[r * COLS + col]["enabled"] and (r * COLS + col) not in reserved
+                if seat_usable(block.seats[r * COLS + col]) and (r * COLS + col) not in reserved
             ]
 
         def enabled_positions(c):
             block = classes[c]
             reserved = reserved_positions[c]
-            return [i for i, s in enumerate(block.seats) if s["enabled"] and i not in reserved]
+            return [i for i, s in enumerate(block.seats) if seat_usable(s) and i not in reserved]
 
         def fill_room_single(c, src_class):
             block = classes[c]
@@ -3100,7 +3141,7 @@ class App:
         # 第二步：有混班的教室依照「誰跟誰互相牽連」分組統一計算，容量要扣掉
         # 國際組保留座位，一般學生才不會被分配到比實際可坐還多的名額。
         capacity = {
-            c: sum(1 for s in classes[c].seats if s["enabled"]) - len(reserved_positions[c])
+            c: sum(1 for s in classes[c].seats if seat_usable(s)) - len(reserved_positions[c])
             for c in range(CLASS_COUNT)
         }
 
@@ -3144,7 +3185,7 @@ class App:
                 reserved = reserved_positions[r]
                 empty_positions = [
                     i for i, s in enumerate(block.seats)
-                    if s["enabled"] and s["assigned"] is None and i not in reserved
+                    if seat_usable(s) and s["assigned"] is None and i not in reserved
                 ]
                 random.shuffle(empty_positions)
                 take_n = min(n - filled, len(empty_positions))
@@ -3198,7 +3239,7 @@ class App:
         for block in classes:
             for col in range(COLS):
                 column_positions = [
-                    r * COLS + col for r in range(ROWS) if block.seats[r * COLS + col]["enabled"]
+                    r * COLS + col for r in range(ROWS) if seat_usable(block.seats[r * COLS + col])
                 ]
                 occupants = [
                     block.seats[p]["assigned"] for p in column_positions
