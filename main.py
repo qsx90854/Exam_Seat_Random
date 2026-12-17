@@ -1292,7 +1292,7 @@ class App:
         """右鍵座位，無視所有規則直接調整：
         有人的座位 → 輸入另一個人的 5 碼代號，兩人交換座位；或是「移除此人」。
         空位 → 輸入要移過來的人的 5 碼代號，他移到這個空位，原本的座位留空；
-               或是讓同一直行後面的人都往前移一格；或是從被移除名單選一個人補回來。"""
+               或是讓同一直行後面的人都往前移一格；或是從沒排到座位／被移除的名單選人補進來。"""
         a = block.seats[pos]["assigned"]
         student = self.student_of(a)
         occupied = student is not None and student["name"].strip() != ""
@@ -1333,21 +1333,21 @@ class App:
                 messagebox.showerror("找不到這個人", f"{code} 沒有對應到有姓名的學生。", parent=win)
                 return
             found = self._find_seat_of(key)
-            if found is None and target.get("removed"):
-                if occupied:
+            if found is None:
+                if not occupied:
+                    fill_in(key)
+                elif target.get("removed"):
                     messagebox.showerror(
                         "這個人已被移除",
                         f"{target['name']}（{code}）在被移除名單裡，請改在空位上按右鍵把他補回來。", parent=win,
                     )
                 else:
-                    fill_in(key)
-                return
-            if found is None:
-                messagebox.showerror(
-                    "這個人沒有座位",
-                    f"{target['name']}（{code}）目前沒有坐在任何教室的座位上(可能是獨立考場或還沒骰)，無法移動。",
-                    parent=win,
-                )
+                    messagebox.showerror(
+                        "這個人沒有座位",
+                        f"{target['name']}（{code}）目前沒有坐在任何教室的座位上，沒辦法交換。"
+                        "請改在空位上按右鍵把他補進去。",
+                        parent=win,
+                    )
                 return
             other_block, other_pos = found
             if other_block is not block or other_pos != pos:
@@ -1378,7 +1378,13 @@ class App:
                 parent=win,
             ):
                 return
-            self.restore_removed_student(key, block, pos)
+            # 直接輸入代號時，有可能是本來就不該排進考場的人，先問清楚。
+            reason = self._not_rolled_reason(key)
+            if reason and not messagebox.askyesno(
+                "這個人原本不排座位", f"{target['name']} {reason}，確定要排進這間教室嗎？", parent=win,
+            ):
+                return
+            self.place_student(key, block, pos)
             win.destroy()
 
         buttons = tk.Frame(win)
@@ -1416,13 +1422,12 @@ class App:
                     shift_box, text="這個空位後面沒有人可以往前移。", font=(FONT_NAME, 9), fg="#6b7280",
                 ).pack(anchor="w")
 
-            box = tk.LabelFrame(win, text="從被移除名單補回", font=(FONT_NAME, 9, "bold"), padx=10, pady=8)
-            box.pack(padx=16, pady=(0, 14), fill="x")
-            # 同年級的排前面，其他年級的放後面
-            keys = sorted(self.removed_keys(), key=lambda k: (k[0] != block.grade_idx, k))
-            if not keys:
-                tk.Label(box, text="目前沒有被移除的學生。", font=(FONT_NAME, 9), fg="#6b7280").pack(anchor="w")
-            else:
+            def add_pick_box(title, keys, empty_text):
+                box = tk.LabelFrame(win, text=title, font=(FONT_NAME, 9, "bold"), padx=10, pady=8)
+                box.pack(padx=16, pady=(0, 10), fill="x")
+                if not keys:
+                    tk.Label(box, text=empty_text, font=(FONT_NAME, 9), fg="#6b7280").pack(anchor="w")
+                    return
                 combo = ttk.Combobox(
                     box, values=[self._student_label(k) for k in keys], state="readonly", width=30,
                     font=(FONT_NAME, 10),
@@ -1433,6 +1438,18 @@ class App:
                     box, text="補到這個座位", command=lambda: fill_in(keys[combo.current()]),
                     bg="#16a34a", fg="white", activebackground="#22c55e", relief="flat", cursor="hand2", padx=8,
                 ).pack(side="left", padx=(8, 0))
+
+            # 只列同年級：沒勾選的年級骰完座位會全部清空，整個年級都列出來反而找不到人。
+            # 別年級的人還是可以在上面直接輸入代號。
+            unseated = self.unseated_keys(block.grade_idx)
+            if unseated:
+                add_pick_box(f"從沒排到座位的名單補入({len(unseated)}人)", unseated, "")
+            add_pick_box(
+                "從被移除名單補回",
+                # 同年級的排前面，其他年級的放後面
+                sorted(self.removed_keys(), key=lambda k: (k[0] != block.grade_idx, k)),
+                "目前沒有被移除的學生。",
+            )
 
         entry.bind("<Return>", confirm)
         win.bind("<Escape>", lambda _e: win.destroy())
@@ -1446,6 +1463,27 @@ class App:
             (g, c, i) for g in range(GRADE_COUNT) for c in range(CLASS_COUNT)
             for i, r in enumerate(self.classes[g][c].roster) if r.get("removed") and r["name"].strip()
         ]
+
+    def unseated_keys(self, g):
+        """這個年級應該要排座位、但目前沒有坐在任何座位上的學生(獨立考場、廠商考的國際組、
+        被移除的人本來就不排，不算在內)。"""
+        seated = {
+            (s["assigned"]["g"], s["assigned"]["c"], s["assigned"]["idx"])
+            for row in self.classes for block in row for s in block.seats if s["assigned"] is not None
+        }
+        return [
+            (g, c, i) for c in range(CLASS_COUNT) for i in self.classes[g][c].rollable_indices()
+            if (g, c, i) not in seated
+        ]
+
+    def _not_rolled_reason(self, key):
+        """這個人為什麼不參加骰座位；會參加就回傳 None。被移除的人要補回來是正常操作，不算。"""
+        student = self.classes[key[0]][key[1]].roster[key[2]]
+        if student.get("separate_room"):
+            return "設定為獨立考場"
+        if student.get("is_international") and self.intl_mode_var.get() == INTL_MODE_VENDOR:
+            return "是國際組，目前選的「廠商考」不排國際組"
+        return None
 
     def _student_label(self, key):
         g, c, i = key
@@ -1523,17 +1561,18 @@ class App:
         self.room_popup.refresh_feasible_count()
         self.commit(f"移除{student['name']}")
 
-    def restore_removed_student(self, key, block, pos):
-        """把被移除的學生補到 block 的第 pos 個座位。"""
+    def place_student(self, key, block, pos):
+        """把目前沒有座位的學生(被移除的、或骰座位沒排到的)補到 block 的第 pos 個座位。"""
         g, c, i = key
         student = self.classes[g][c].roster[i]
+        action = "補回" if student["removed"] else "補入"
         student["removed"] = None
         block.seats[pos]["assigned"] = {"g": g, "c": c, "idx": i}
         block.refresh_cell(pos)
         block.update_count_label()
         self.rules_popup.load_selected_class()
         self.room_popup.refresh_feasible_count()
-        self.commit(f"補回{student['name']}")
+        self.commit(f"{action}{student['name']}")
 
     def _clear_removed_from_seats(self):
         """載入檔案後呼叫：座位表跟規則表是分開的檔案，可能載入「某人移除前」的座位表，
@@ -2881,6 +2920,16 @@ class App:
             messagebox.showwarning("沒有勾選年級", "請先在右上角「骰座位範圍」至少勾選一個年級。")
             return
 
+        # 先算座位夠不夠，骰之前就講清楚差在哪裡，不要等骰完才發現有人沒位子。
+        lines = [line for g in grades for line in self._seat_shortage_lines(g)]
+        if lines and not messagebox.askyesno(
+            "座位不夠",
+            "以下教室的座位不夠，骰完會有人沒有座位：\n\n" + "\n".join(lines) +
+            "\n\n可以先取消一些保留空位、多勾選座位，或到「教室用規則表」重新配對。\n\n還是要繼續骰嗎？",
+            icon="warning", default="no",
+        ):
+            return
+
         # 沒勾選的年級這次不考：座位全部清空，匯出骰完教室名單時也就不會有這些年級。
         for g in range(GRADE_COUNT):
             if g not in grades:
@@ -2889,16 +2938,80 @@ class App:
                         s["assigned"] = None
                 self.refresh_grade(g)
 
-        warnings = []
+        shortages, warnings = [], []
         for g in grades:
-            warnings.extend(self._roll_grade(g))
+            grade_shortages, grade_warnings = self._roll_grade(g)
+            shortages.extend(grade_shortages)
+            warnings.extend(grade_warnings)
         self.commit("骰座位")
 
         grade_names = "、".join(self.grade_labels[g].get() for g in grades)
-        if warnings:
-            messagebox.showwarning("骰座位完成(有部分名額沒排到)", "\n".join(warnings))
+        if shortages:
+            blocked = sum(1 for g in grades for block in self.classes[g] for s in block.seats if s["blocked"])
+            shortages.append(
+                "\n可以在空位上按右鍵，從「沒排到座位的名單」把人補進去；或是按「復原上一動」，"
+                + (f"取消一些保留空位(目前共 {blocked} 個)、" if blocked else "")
+                + "多勾選座位或重新配對後再骰一次。"
+            )
+            if warnings:
+                shortages.append("")
+        if shortages or warnings:
+            messagebox.showwarning(
+                "骰座位完成(有人沒排到座位)" if shortages else "骰座位完成(有規則沒辦法滿足)",
+                "\n".join(shortages + warnings),
+            )
         else:
             messagebox.showinfo("完成", f"已依照教室用規則表，把 {grade_names} 的學生骰進教室了。")
+
+    def _seat_shortage_lines(self, g):
+        """骰座位之前估算這個年級哪些教室坐不下，每組教室一行說明，坐得下就不列。
+
+        互相配對的教室要合在一起算(人可以互相流動)；但「留在原班」和校內考的國際組只能坐
+        自己班的教室，就算整組座位夠，自己班教室不夠一樣會有人沒位子。算出來的是理論上最少的人數，很多人「留在原班」時實際可能再多幾個。"""
+        classes = self.classes[g]
+        intl_school_mode = self.intl_mode_var.get() == INTL_MODE_SCHOOL
+        capacity = [sum(1 for s in block.seats if seat_usable(s)) for block in classes]
+        home = [
+            sum(
+                1 for i in block.rollable_indices()
+                if block.roster[i].get("stay_home")
+                or (intl_school_mode and block.roster[i].get("is_international"))
+            )
+            for block in classes
+        ]
+        total = [len(block.rollable_indices()) for block in classes]
+
+        groups = {c: {c} for c in range(CLASS_COUNT)}
+        for c in range(CLASS_COUNT):
+            cfg = self.room_configs[(g, c)]
+            if cfg["enabled"]:
+                merged = set(groups[c])
+                for src in (cfg["source_a"], cfg["source_b"]):
+                    if src is not None:
+                        merged |= groups[src]
+                for x in merged:
+                    groups[x] = merged
+
+        lines = []
+        for c in range(CLASS_COUNT):
+            group = sorted(groups[c])
+            if group[0] != c:
+                continue  # 同一組只在第一間教室時算一次
+            people, seats = sum(total[x] for x in group), sum(capacity[x] for x in group)
+            seated_home = sum(min(home[x], capacity[x]) for x in group)
+            seated = seated_home + min(people - sum(home[x] for x in group), seats - seated_home)
+            if seated >= people:
+                continue
+            name = f"{self.grade_labels[g].get()}{'、'.join(CLASS_CHARS[x] for x in group)}班"
+            blocked = sum(1 for x in group for s in classes[x].seats if s["blocked"])
+            line = f"{name}：{people} 人，可以坐 {seats} 個"
+            if blocked:
+                line += f"(另有 {blocked} 個保留空位)"
+            line += f"，至少會有 {people - seated} 人沒有座位"
+            if people <= seats:
+                line += "(留在原班或國際組的人比自己班教室的座位多)"
+            lines.append(line)
+        return lines
 
     def _solve_group_targets(self, rooms, mixed_rooms, capacity, sizes, iterations=40):
         """算出每間教室該留多少座位給它的兩個來源班。
@@ -3215,22 +3328,22 @@ class App:
             for pos, ridx in zip(reserved_list, intl_pool[c]):
                 block.seats[pos]["assigned"] = {"g": g, "c": c, "idx": ridx}
 
+        # 沒排到的人列出姓名，老師才知道要補誰；太多時只列前幾個，完整名單在空位按右鍵看得到。
         shortages = []
         for c in range(CLASS_COUNT):
-            leftover = remaining(c)
-            if leftover > 0:
+            left = (
+                pools[c]["home_only"][cursors[c]["home"]:] + pools[c]["flexible"][cursors[c]["flex"]:]
+                + intl_pool[c][len(reserved_positions[c]):]
+            )
+            if left:
+                names = [f"{i + 1:02d} {classes[c].roster[i]['name']}" for i in sorted(left)]
+                more = "…等" if len(names) > 10 else ""
                 shortages.append(
-                    f"{self.grade_labels[g].get()}{CLASS_CHARS[c]}班還有 {leftover} 位學生這次沒有被排進任何教室"
-                    "(表示分配到的教室座位不夠，可考慮用「自動選擇對應」重新分組，或增加勾選的座位)"
-                )
-            intl_leftover = len(intl_pool[c]) - len(reserved_positions[c])
-            if intl_leftover > 0:
-                shortages.append(
-                    f"{self.grade_labels[g].get()}{CLASS_CHARS[c]}班還有 {intl_leftover} 位國際組學生"
-                    "沒有被排進教室(表示這間教室座位不夠留給國際組，可考慮增加勾選的座位)"
+                    f"{self.grade_labels[g].get()}{CLASS_CHARS[c]}班還有 {len(left)} 位學生沒有座位："
+                    f"{'、'.join(names[:10])}{more}"
                 )
 
-        shortages.extend(self._resolve_avoid_conflicts(g))
+        warnings = self._resolve_avoid_conflicts(g)
 
         # 人數比座位少時，空位只能在每一直行的最後面：每個直行各自把有坐人的
         # 往前(講台方向)補齊、保持原本的前後順序，空位自然就集中到直行尾端。
@@ -3249,7 +3362,7 @@ class App:
                     block.seats[p]["assigned"] = occupants[n] if n < len(occupants) else None
 
         self.refresh_grade(g)
-        return shortages
+        return shortages, warnings
 
     # ---------------- 不與特定人士同考場 ----------------
     @staticmethod
