@@ -1,5 +1,6 @@
 """教室座位隨機安排產生器 - 多年級/多班級 UI (Tkinter)"""
 
+import collections
 import ctypes
 import datetime
 import itertools
@@ -95,6 +96,7 @@ SHOW_RESET_BUTTON = False  # 「還原」按鈕先隱藏，暫時用不到；要
 
 CELL_W, CELL_H = 76, 44
 GRID_PAD = 1  # 座位畫布四周的留白，避免最外圈的框線被裁掉
+UNDO_LIMIT = 50  # 「復原上一動」最多記幾步；每一步都是一份完整快照，不設上限記憶體會一直長大
 
 
 class ClassBlock:
@@ -122,11 +124,14 @@ class ClassBlock:
         #   avoid_with   不與特定人士同考場：存對方的「年級班級座號」代碼(如 "70101")清單
         # is_international 是否為國際組學生(從 Excel「國際」欄位匯入)，校內考模式下
         # 骰座位時會無條件排到原班級教室最後面的位置，詳見 App._roll_grade。
+        # removed 是否已被「移除此人」：None = 沒有，{"room": 移除前的座位, "time": 移除時間}
+        # = 已移除。姓名刻意留在名冊裡不清掉：清掉的話，載入移除前的座位表會出現
+        # 「座位上有人但沒有姓名」的空白列，補回來時也得另外記住他原本叫什麼。
         self.roster = [
             {
                 "seatNo": i + 1, "name": "", "gender": "",
                 "stay_home": False, "separate_room": False, "avoid_with": [],
-                "is_international": False,
+                "is_international": False, "removed": None,
             }
             for i in range(TOTAL)
         ]
@@ -182,6 +187,13 @@ class ClassBlock:
         self.canvas.pack(side="top", padx=3, pady=3)
         self.canvas.bind("<Button-1>", self._on_canvas_click)
         self.canvas.bind("<Button-3>", self._on_canvas_right_click)
+
+        # 教室下方的組成統計(這間教室的人分別來自哪些班)，由 update_count_label 一起更新。
+        self.composition_label = tk.Label(
+            self.frame, text="", bg="white", fg="#374151", font=(FONT_NAME, 9),
+            anchor="w", justify="left", wraplength=COLS * CELL_W,
+        )
+        self.composition_label.pack(side="top", fill="x", padx=6, pady=(0, 2))
 
         self.cell_items = []
         self._build_cells()
@@ -266,6 +278,7 @@ class ClassBlock:
             room_popup = getattr(self.app, "room_popup", None)
             if room_popup is not None:
                 room_popup.refresh_feasible_count()
+            self.app.commit(f"{'開啟' if self.seats[i]['enabled'] else '關閉'}{self.room_name()}座位")
 
     def _on_canvas_right_click(self, event):
         c, r = (event.x - GRID_PAD) // CELL_W, (event.y - GRID_PAD) // CELL_H
@@ -291,11 +304,19 @@ class ClassBlock:
         if new_text and new_text.strip():
             self.class_label_text = new_text.strip()
             self.class_label.configure(text=self.class_label_text)
+            self.app.commit("修改班級顯示文字")
+
+    def room_name(self):
+        """這間教室給人看的名稱，例如「七年級忠班」，用在提示訊息和復原按鈕上。"""
+        return f"{self.app.grade_labels[self.grade_idx].get()}{self.class_char}班"
 
     def update_count_label(self):
         # 顯示「骰進這間教室的人數」，不是座位(容量)總數：要有指派到的座位、
         # 而且那個座位對應的學生真的有填姓名，才算一個人。
-        count = 0
+        #
+        # 組成統計跟人數用同一次計算的結果一起更新：任何會改變人數的動作本來就會
+        # 呼叫這裡，兩個數字才不會發生「人數變了、統計還停在舊結果」。
+        by_class = collections.Counter()
         for s in self.seats:
             assigned = s["assigned"]
             if assigned is None or not s["enabled"]:
@@ -305,19 +326,36 @@ class ClassBlock:
             else:
                 student = self.app.get_class(assigned["g"], assigned["c"]).roster[assigned["idx"]]
             if student["name"].strip():
-                count += 1
-        self.count_label.configure(text=f"({count}人)")
+                by_class[(assigned["g"], assigned["c"])] += 1
+        self.count_label.configure(text=f"({sum(by_class.values())}人)")
+
+        # 匯出 Word 截圖(print_mode)時藏起來，不要印進座位表，版面也跟以前一樣。
+        if self.app.print_mode:
+            self.composition_label.pack_forget()
+            return
+        if not self.composition_label.winfo_manager():
+            self.composition_label.pack(side="top", fill="x", padx=6, pady=(0, 2))
+        if by_class:
+            # 強制換位置可以跨年級，別的年級的人前面加上年級數字(例如「8忠」)才分得出來。
+            parts = "、".join(
+                f"{'' if g == self.grade_idx else GRADE_NUMBERS[g]}{CLASS_CHARS[c]} {n}"
+                for (g, c), n in sorted(by_class.items())
+            )
+            text = f"組成：{parts}（共 {sum(by_class.values())} 人）"
+        else:
+            text = "組成：(尚未排入學生)"
+        self.composition_label.configure(text=text)
 
     def named_indices(self):
         return [i for i, r in enumerate(self.roster) if r["name"].strip() != ""]
 
     def rollable_indices(self):
-        """有填姓名、沒有勾選「獨立考場」的學生才需要骰進某間教室的座位；
-        廠商考模式下國際組學生也不排進考場。"""
+        """有填姓名、沒有勾選「獨立考場」、沒有被移除的學生才需要骰進某間教室的
+        座位；廠商考模式下國際組學生也不排進考場。"""
         skip_intl = self.app.intl_mode_var.get() == INTL_MODE_VENDOR
         return [
             i for i, r in enumerate(self.roster)
-            if r["name"].strip() != "" and not r.get("separate_room", False)
+            if r["name"].strip() != "" and not r.get("separate_room", False) and not r.get("removed")
             and not (skip_intl and r.get("is_international", False))
         ]
 
@@ -427,6 +465,13 @@ class ClassBlock:
             # 舊版規則表沒有這個欄位：保留目前(Excel 匯入)的值，不要被清成 False。
             if "is_international" in d:
                 self.roster[i]["is_international"] = bool(d["is_international"])
+            # 舊版規則表沒有 removed：那時候還沒有移除功能，所以一律當作「沒有被移除」，
+            # 不能沿用目前的值，不然載回舊名單時會有人莫名其妙不見。
+            removed = d.get("removed")
+            self.roster[i]["removed"] = (
+                {"room": str(removed.get("room", "")), "time": str(removed.get("time", ""))}
+                if isinstance(removed, dict) else None
+            )
         self.refresh_all()
 
 
@@ -446,6 +491,7 @@ class RulesPopup:
         self.win.withdraw()
 
         self._snapshot = None  # 開啟視窗當下的資料快照，取消時用來還原
+        self._loading = False  # 正在把名冊資料填進畫面，不是使用者在打字
 
         self.win.columnconfigure(0, weight=1)
         self.win.rowconfigure(0, weight=1)
@@ -568,8 +614,10 @@ class RulesPopup:
         for i in range(TOTAL):
             row_bg = "#fafafa" if i % 2 else "white"
 
-            tk.Label(self.body_frame, text=f"{i + 1:02d}", bg=row_bg, fg="#6b7280", font=(FONT_NAME, 9, "bold")).grid(
-                row=i, column=0, sticky="nsew", ipady=3)
+            seat_label = tk.Label(
+                self.body_frame, text=f"{i + 1:02d}", bg=row_bg, fg="#6b7280", font=(FONT_NAME, 9, "bold"),
+            )
+            seat_label.grid(row=i, column=0, sticky="nsew", ipady=3)
 
             name_var = tk.StringVar()
             entry = tk.Entry(self.body_frame, textvariable=name_var, font=(FONT_NAME, 9), bd=1, relief="solid")
@@ -611,7 +659,7 @@ class RulesPopup:
             avoid_combo.bind("<Double-Button-1>", lambda _e, i=i: self._edit_avoid_with(i))
 
             self.row_widgets.append({
-                "name_var": name_var,
+                "name_var": name_var, "seat_label": seat_label,
                 "stay_home_var": stay_home_var, "separate_var": separate_var,
                 "avoid_var": avoid_var, "avoid_list_var": avoid_list_var, "avoid_combo": avoid_combo,
             })
@@ -621,12 +669,28 @@ class RulesPopup:
         idx = self.combo.current()
         self.current_grade, self.current_class = divmod(idx, CLASS_COUNT)
         roster = self.app.get_class(self.current_grade, self.current_class).roster
-        for i, row in enumerate(self.row_widgets):
-            row["name_var"].set(roster[i]["name"])
-            row["stay_home_var"].set(roster[i].get("stay_home", False))
-            row["separate_var"].set(roster[i].get("separate_room", False))
-            row["avoid_var"].set(bool(roster[i].get("avoid_with")))
-            self._refresh_avoid_combo(i, roster[i].get("avoid_with", []))
+        # name_var 一被 set 就會觸發 _on_name_change。這裡只是把名冊填進畫面，不是使用者
+        # 在改姓名，不擋掉的話會重畫 64 次整個年級，還會被當成修改記進「復原上一動」。
+        self._loading = True
+        try:
+            for i, row in enumerate(self.row_widgets):
+                row["name_var"].set(roster[i]["name"])
+                row["stay_home_var"].set(roster[i].get("stay_home", False))
+                row["separate_var"].set(roster[i].get("separate_room", False))
+                row["avoid_var"].set(bool(roster[i].get("avoid_with")))
+                self._refresh_avoid_combo(i, roster[i].get("avoid_with", []))
+                removed = bool(roster[i].get("removed"))
+                row["seat_label"].configure(
+                    text=f"{i + 1:02d} 已移除" if removed else f"{i + 1:02d}",
+                    fg="#dc2626" if removed else "#6b7280",
+                )
+        finally:
+            self._loading = False
+
+    def _student_text(self, i):
+        return (
+            f"{self.app.grade_labels[self.current_grade].get()}{CLASS_CHARS[self.current_class]}{i + 1:02d}"
+        )
 
     def _refresh_avoid_combo(self, i, codes):
         """把右邊下拉選單的內容更新成目前這個學生的「不與特定人士同考場」代號清單。"""
@@ -635,17 +699,24 @@ class RulesPopup:
         row["avoid_list_var"].set(codes[0] if codes else "")
 
     def _on_name_change(self, i):
+        if self._loading:
+            return
         cls = self.app.get_class(self.current_grade, self.current_class)
         cls.roster[i]["name"] = self.row_widgets[i]["name_var"].get()
-        # 這個學生可能被其他教室當作混班來源，所以整個年級的座位表都要重畫。
-        self.app.refresh_grade(self.current_grade)
+        # 這個學生可能坐在任何一間教室(混班、或被強制換到別的年級)，找到他坐的那間重畫。
+        self.app.refresh_student((self.current_grade, self.current_class, i))
         room_popup = getattr(self.app, "room_popup", None)
         if room_popup is not None:
             room_popup.refresh_feasible_count()
+        # 打字是一個字一個字觸發的，同一格連續打的字合併成一步，復原才不會一次只退一個字。
+        self.app.commit(
+            f"修改{self._student_text(i)}姓名", merge_key=("name", self.current_grade, self.current_class, i),
+        )
 
     def _on_stay_home_change(self, i):
         cls = self.app.get_class(self.current_grade, self.current_class)
         cls.roster[i]["stay_home"] = self.row_widgets[i]["stay_home_var"].get()
+        self.app.commit(f"修改{self._student_text(i)}規則")
 
     def _on_separate_room_change(self, i):
         cls = self.app.get_class(self.current_grade, self.current_class)
@@ -653,6 +724,7 @@ class RulesPopup:
         room_popup = getattr(self.app, "room_popup", None)
         if room_popup is not None:
             room_popup.refresh_feasible_count()
+        self.app.commit(f"修改{self._student_text(i)}規則")
 
     def _on_avoid_with_toggle(self, i):
         row = self.row_widgets[i]
@@ -664,6 +736,7 @@ class RulesPopup:
         else:
             cls.roster[i]["avoid_with"] = []
             self._refresh_avoid_combo(i, [])
+            self.app.commit(f"修改{self._student_text(i)}規則")
 
     def _edit_avoid_with(self, i):
         """跳出視窗輸入(可複數、用逗號或空白分隔)像 70101 這種「年級班級座號」
@@ -691,6 +764,7 @@ class RulesPopup:
         cls.roster[i]["avoid_with"] = valid_codes
         self.row_widgets[i]["avoid_var"].set(bool(valid_codes))
         self._refresh_avoid_combo(i, valid_codes)
+        self.app.commit(f"修改{self._student_text(i)}規則")
         return bool(valid_codes)
 
     def refresh_class_options(self):
@@ -717,8 +791,12 @@ class RulesPopup:
 
     def cancel(self):
         if self._snapshot is not None:
+            # 只還原這個視窗改得到的欄位。視窗開著時主畫面還是可以操作，如果整份名冊
+            # 蓋回去，這段期間在座位上「移除此人」的結果會跟著不見。
             for (g, c), data in self._snapshot.items():
-                self.app.get_class(g, c).roster_from_dict(data)
+                for r, old in zip(self.app.get_class(g, c).roster, data):
+                    for k in ("name", "stay_home", "separate_room", "avoid_with"):
+                        r[k] = old[k]
             self._snapshot = None
             self.load_selected_class()
             for g in range(GRADE_COUNT):
@@ -726,6 +804,7 @@ class RulesPopup:
             room_popup = getattr(self.app, "room_popup", None)
             if room_popup is not None:
                 room_popup.refresh_feasible_count()
+            self.app.commit("取消學生規則表的修改")
         self.win.withdraw()
 
 
@@ -864,11 +943,13 @@ class RoomMixPopup:
         # 配對一定是雙向的，而且舊的配對對象會被自動解除，所以可能有好幾列
         # 同時變化，整批重新整理畫面最保險。
         self.refresh_all_rows()
+        self.app.commit(f"修改{self.app.get_class(g, c).room_name()}配對")
 
     def _on_mode_change(self, g, c):
         w = self.row_widgets[(g, c)]
         cfg = self.app.room_configs[(g, c)]
         cfg["mode"] = "random" if w["mode_var"].get() == "完全亂數" else "column"
+        self.app.commit(f"修改{self.app.get_class(g, c).room_name()}組成方式")
 
     def _set_row_state(self, g, c, enabled):
         w = self.row_widgets[(g, c)]
@@ -912,6 +993,7 @@ class RoomMixPopup:
         self.refresh_all_rows()
         self.refresh_feasible_count()
         self._update_match_result_label()
+        self.app.commit(f"自動選擇對應({self.app.grade_labels[g].get()})")
         if shortfall:
             messagebox.showwarning(
                 "分組完成(容量仍然偏緊)",
@@ -932,6 +1014,7 @@ class RoomMixPopup:
         self.refresh_all_rows()
         self.refresh_feasible_count()
         self._update_match_result_label()
+        self.app.commit("自動選擇對應(全部年級)")
 
         tight = [(g, idx, s) for g, idx, s in results if s]
         if tight:
@@ -975,6 +1058,7 @@ class RoomMixPopup:
             self.refresh_feasible_count()
             for g in range(GRADE_COUNT):
                 self.app.refresh_grade(g)
+            self.app.commit("取消教室規則表的修改")
         self.win.withdraw()
 
 
@@ -1002,11 +1086,144 @@ class App:
 
         self.print_mode = False  # 匯出 Word 截圖時暫時打開，空座位畫成全白
 
+        # 復原上一動：_undo_stack 每筆是 {"label", "merge_key", "state"(動作之前的快照)}，
+        # _last_state 是最近一次 commit 時的快照，詳見 commit()。
+        # _redo_stack 是被復原掉的步驟 {"label", "state"(復原之前的快照)}，給「取消復原」用。
+        self._undo_stack = []
+        self._redo_stack = []
+        self._last_state = None
+
         self._build_topbar()
         self._build_notebook()
 
         self.rules_popup = RulesPopup(root, self)
         self.room_popup = RoomMixPopup(root, self)
+
+        self._last_state = self._capture_state()
+        self._refresh_undo_button()
+        # Caps Lock 開著時 Tk 收到的是大寫 Z，兩種都要綁。
+        root.bind_all("<Control-z>", self._on_undo_key)
+        root.bind_all("<Control-Z>", self._on_undo_key)
+        root.bind_all("<Control-y>", self._on_redo_key)
+        root.bind_all("<Control-Y>", self._on_redo_key)
+
+    # ---------------- 復原上一動 ----------------
+    # 做法是「整份快照」：每次動作做完呼叫 commit()，跟上一次的快照比對，有變才記一步。
+    # 不是每種動作各寫一個反向操作，因為骰座位、載入檔案這種一次改幾百格的動作很難反著做，
+    # 而且以後新增功能時只要記得在最後呼叫 commit() 就能復原。就算忘了呼叫，undo() 也會先
+    # 檢查有沒有還沒記到的變動，所以不會漏掉或一次退太多步。
+
+    def _capture_state(self):
+        """目前所有使用者改得到的資料。assigned / avoid_with / removed 在程式裡都是整個換新的、
+        不會就地修改，所以快照直接共用同一個物件就好，不用 deepcopy(快很多)。"""
+        blocks = [block for row in self.classes for block in row]
+        return {
+            "grade_labels": [v.get() for v in self.grade_labels],
+            "class_labels": [b.class_label_text for b in blocks],
+            "seats": [[(s["enabled"], s["assigned"]) for s in b.seats] for b in blocks],
+            "rosters": [b.roster_to_dict() for b in blocks],
+            "room_configs": {k: dict(v) for k, v in self.room_configs.items()},
+            "last_match": dict(self.room_popup.last_match),
+            "grade_roll": [v.get() for v in self.grade_roll_vars],
+            "intl_mode": self.intl_mode_var.get(),
+            "highlight_intl": self.highlight_intl_var.get(),
+        }
+
+    def _restore_state(self, state):
+        for g, label in enumerate(state["grade_labels"]):
+            self._set_grade_label(g, label)
+        blocks = [block for row in self.classes for block in row]
+        for n, block in enumerate(blocks):
+            block.class_label_text = state["class_labels"][n]
+            block.class_label.configure(text=block.class_label_text)
+            for seat, (enabled, assigned) in zip(block.seats, state["seats"][n]):
+                seat["enabled"], seat["assigned"] = enabled, assigned
+            for r, old in zip(block.roster, state["rosters"][n]):
+                r.clear()
+                r.update(old)
+        self.room_configs = {k: dict(v) for k, v in state["room_configs"].items()}
+        self.room_popup.last_match = dict(state["last_match"])
+        for var, value in zip(self.grade_roll_vars, state["grade_roll"]):
+            var.set(value)
+        self.intl_mode_var.set(state["intl_mode"])
+        self.highlight_intl_var.set(state["highlight_intl"])
+
+        self.refresh_all_grades()
+        self.rules_popup.refresh_class_options()
+        self.rules_popup.load_selected_class()
+        self.room_popup.refresh_grade_tabs()
+        self.room_popup.refresh_all_rows()
+        self.room_popup.refresh_feasible_count()
+        self.room_popup._update_match_result_label()
+        self.refresh_removed_tab()
+
+    def commit(self, label, merge_key=None):
+        """動作做完後呼叫，把「動作之前」的狀態記成可以復原的一步；實際上沒有東西改變
+        就不會記。merge_key 跟上一步相同時(例如在同一格連續打字)併進上一步。"""
+        if self._last_state is None:
+            return  # 畫面還在建立中
+        state = self._capture_state()
+        if state == self._last_state:
+            return
+        # 復原之後又做了新的修改，被復原掉的那些步驟就接不回來了。
+        self._redo_stack.clear()
+        top = self._undo_stack[-1] if self._undo_stack else None
+        if merge_key is None or top is None or top["merge_key"] != merge_key:
+            self._undo_stack.append({"label": label, "merge_key": merge_key, "state": self._last_state})
+            del self._undo_stack[:-UNDO_LIMIT]
+        self._last_state = state
+        self.refresh_removed_tab()
+        self._refresh_undo_button()
+
+    def undo(self):
+        """把上一次的修改整個還原，可以連續按、一步一步往回退。"""
+        self.commit("其他修改")  # 萬一有動作忘了 commit，先補記，不要混進上一步一起退掉
+        while self._undo_stack:
+            step = self._undo_stack.pop()
+            state = step["state"]
+            if state != self._last_state:  # 改完又改回原樣的步驟直接跳過，不然按了會像沒反應
+                self._redo_stack.append({"label": step["label"], "state": self._last_state})
+                self._restore_state(state)
+                self._last_state = state
+                break
+        self._refresh_undo_button()
+
+    def redo(self):
+        """取消復原：把剛才復原掉的動作重新套用回去，可以連續按。"""
+        self.commit("其他修改")  # 有還沒記到的新修改時，這裡會清掉 _redo_stack，不會蓋掉新修改
+        if self._redo_stack:
+            step = self._redo_stack.pop()
+            self._undo_stack.append({"label": step["label"], "merge_key": None, "state": self._last_state})
+            self._restore_state(step["state"])
+            self._last_state = step["state"]
+        self._refresh_undo_button()
+
+    def _on_redo_key(self, _event=None):
+        if self.root.grab_current() is None:
+            self.redo()
+        return "break"
+
+    def _on_undo_key(self, _event=None):
+        # 右鍵視窗、輸入視窗開著時不理會：那些視窗記著目前座位上的人，底下的資料先變會對不起來。
+        if self.root.grab_current() is None:
+            self.undo()
+        return "break"
+
+    def _refresh_undo_button(self):
+        if self._undo_stack:
+            label = self._undo_stack[-1]["label"]
+            self.undo_button.configure(
+                state="normal", text=f"↩ 復原上一動：{label}", bg="#f59e0b", cursor="hand2",
+            )
+        else:
+            self.undo_button.configure(state="disabled", text="↩ 復原上一動", bg="#e5e7eb", cursor="")
+        if self._redo_stack:
+            label = self._redo_stack[-1]["label"]
+            self.redo_button.configure(
+                state="normal", text=f"↪ 取消復原：{label}", bg="#93c5fd", cursor="hand2",
+            )
+        else:
+            self.redo_button.configure(state="disabled", text="↪ 取消復原", bg="#e5e7eb", cursor="")
 
     def get_class(self, grade_idx, class_idx):
         return self.classes[grade_idx][class_idx]
@@ -1024,6 +1241,16 @@ class App:
             return None
         return self.classes[assigned["g"]][assigned["c"]].roster[assigned["idx"]]
 
+    def refresh_student(self, key):
+        """重畫 key=(年級, 班級, 名冊索引) 這個學生坐的座位(可能在別的班、別的年級)。"""
+        for row in self.classes:
+            for block in row:
+                for pos, seat in enumerate(block.seats):
+                    a = seat["assigned"]
+                    if a is not None and (a["g"], a["c"], a["idx"]) == key:
+                        block.refresh_cell(pos)
+                        block.update_count_label()
+
     def _find_seat_of(self, key):
         """找出 key=(年級, 班級, 名冊索引) 這個學生目前坐在哪間教室的哪個座位。"""
         for row in self.classes:
@@ -1036,8 +1263,9 @@ class App:
 
     def open_seat_dialog(self, block, pos, x_root, y_root):
         """右鍵座位，無視所有規則直接調整：
-        有人的座位 → 輸入另一個人的 5 碼代號，兩人交換座位；
-        空位 → 輸入要移過來的人的 5 碼代號，他移到這個空位，原本的座位留空。"""
+        有人的座位 → 輸入另一個人的 5 碼代號，兩人交換座位；或是「移除此人」。
+        空位 → 輸入要移過來的人的 5 碼代號，他移到這個空位，原本的座位留空；
+               或是讓同一直行後面的人都往前移一格；或是從被移除名單選一個人補回來。"""
         a = block.seats[pos]["assigned"]
         student = self.student_of(a)
         occupied = student is not None and student["name"].strip() != ""
@@ -1077,6 +1305,15 @@ class App:
                 messagebox.showerror("找不到這個人", f"{code} 沒有對應到有姓名的學生。", parent=win)
                 return
             found = self._find_seat_of(key)
+            if found is None and target.get("removed"):
+                if occupied:
+                    messagebox.showerror(
+                        "這個人已被移除",
+                        f"{target['name']}（{code}）在被移除名單裡，請改在空位上按右鍵把他補回來。", parent=win,
+                    )
+                else:
+                    fill_in(key)
+                return
             if found is None:
                 messagebox.showerror(
                     "這個人沒有座位",
@@ -1096,17 +1333,236 @@ class App:
                 for b, p in ((block, pos), (other_block, other_pos)):
                     b.refresh_cell(p)
                     b.update_count_label()
+                self.commit(
+                    f"交換{student['name']}和{target['name']}" if occupied else f"移動{target['name']}"
+                )
+            win.destroy()
+
+        def remove():
+            if self._ask_and_remove_student(block, pos, win):
+                win.destroy()
+
+        def fill_in(key):
+            target = self.classes[key[0]][key[1]].roster[key[2]]
+            if key[0] != block.grade_idx and not messagebox.askyesno(
+                "不同年級",
+                f"{target['name']} 不是{self.grade_labels[block.grade_idx].get()}的學生，確定要補進這間教室嗎？",
+                parent=win,
+            ):
+                return
+            self.restore_removed_student(key, block, pos)
             win.destroy()
 
         buttons = tk.Frame(win)
-        buttons.pack(padx=16, pady=(4, 14), anchor="e")
-        tk.Button(buttons, text="確定", width=8, command=confirm).pack(side="left", padx=(0, 6))
-        tk.Button(buttons, text="取消", width=8, command=win.destroy).pack(side="left")
+        buttons.pack(padx=16, pady=(4, 14), fill="x")
+        if occupied:
+            tk.Button(
+                buttons, text="🗑 移除此人", width=10, command=remove,
+                bg="#dc2626", fg="white", activebackground="#ef4444", relief="flat", cursor="hand2",
+            ).pack(side="left", padx=(0, 20))
+        tk.Button(buttons, text="取消", width=8, command=win.destroy).pack(side="right")
+        tk.Button(buttons, text="確定", width=8, command=confirm).pack(side="right", padx=(0, 6))
+
+        if not occupied:
+            behind = self._people_behind(block, pos)
+
+            def shift_forward():
+                self.fill_gap_from_behind(block, pos)
+                win.destroy()
+
+            shift_box = tk.LabelFrame(
+                win, text="用同一直行的人遞補", font=(FONT_NAME, 9, "bold"), padx=10, pady=8,
+            )
+            shift_box.pack(padx=16, pady=(0, 10), fill="x")
+            if behind:
+                tk.Button(
+                    shift_box, text=f"⬆ 後面 {behind} 個人往前移一格", command=shift_forward,
+                    bg="#2563eb", fg="white", activebackground="#3b82f6", relief="flat", cursor="hand2", padx=8,
+                ).pack(anchor="w")
+            else:
+                tk.Label(
+                    shift_box, text="這個空位後面沒有人可以往前移。", font=(FONT_NAME, 9), fg="#6b7280",
+                ).pack(anchor="w")
+
+            box = tk.LabelFrame(win, text="從被移除名單補回", font=(FONT_NAME, 9, "bold"), padx=10, pady=8)
+            box.pack(padx=16, pady=(0, 14), fill="x")
+            # 同年級的排前面，其他年級的放後面
+            keys = sorted(self.removed_keys(), key=lambda k: (k[0] != block.grade_idx, k))
+            if not keys:
+                tk.Label(box, text="目前沒有被移除的學生。", font=(FONT_NAME, 9), fg="#6b7280").pack(anchor="w")
+            else:
+                combo = ttk.Combobox(
+                    box, values=[self._student_label(k) for k in keys], state="readonly", width=30,
+                    font=(FONT_NAME, 10),
+                )
+                combo.current(0)
+                combo.pack(side="left")
+                tk.Button(
+                    box, text="補到這個座位", command=lambda: fill_in(keys[combo.current()]),
+                    bg="#16a34a", fg="white", activebackground="#22c55e", relief="flat", cursor="hand2", padx=8,
+                ).pack(side="left", padx=(8, 0))
 
         entry.bind("<Return>", confirm)
         win.bind("<Escape>", lambda _e: win.destroy())
         entry.focus_set()
         win.grab_set()
+
+    # ---------------- 移除學生 / 補回 ----------------
+    def removed_keys(self):
+        """所有被移除的學生 [(年級, 班級, 名冊索引), ...]。"""
+        return [
+            (g, c, i) for g in range(GRADE_COUNT) for c in range(CLASS_COUNT)
+            for i, r in enumerate(self.classes[g][c].roster) if r.get("removed") and r["name"].strip()
+        ]
+
+    def _student_label(self, key):
+        g, c, i = key
+        r = self.classes[g][c].roster[i]
+        code = f"{GRADE_NUMBERS[g]}{c + 1:02d}{r['seatNo']:02d}"
+        return f"{self.grade_labels[g].get()} {CLASS_CHARS[c]}{r['seatNo']:02d} {r['name']}（{code}）"
+
+    @staticmethod
+    def _seats_behind(block, pos):
+        """同一直行裡，pos 後面(離講台更遠)有勾選的座位，由前到後。"""
+        return [p for p in range(pos + COLS, TOTAL, COLS) if block.seats[p]["enabled"]]
+
+    def _people_behind(self, block, pos):
+        """同一直行裡，pos 後面有勾選的座位上坐了幾個人。"""
+        students = (self.student_of(block.seats[p]["assigned"]) for p in self._seats_behind(block, pos))
+        return sum(1 for s in students if s is not None and s["name"].strip())
+
+    def _shift_column_forward(self, block, pos):
+        """pos 是空位，同一直行後面的人各往前(講台方向)一格。每個人剛好前進一格
+        (跳過沒勾選的座位)，後面原本就有的其他空位相對位置不變。"""
+        chain = [pos] + self._seats_behind(block, pos)
+        for front, back in zip(chain, chain[1:]):
+            block.seats[front]["assigned"] = block.seats[back]["assigned"]
+        block.seats[chain[-1]]["assigned"] = None
+
+    def fill_gap_from_behind(self, block, pos):
+        """右鍵空位的「後面的人往前移一格」。"""
+        self._shift_column_forward(block, pos)
+        block.refresh_all()
+        self.commit(f"{block.room_name()}第{pos % COLS + 1}行往前移")
+
+    def _ask_and_remove_student(self, block, pos, parent_win):
+        """問清楚要不要讓後面的人往前遞補，再移除 pos 這個座位上的人。回傳有沒有真的移除。"""
+        a = block.seats[pos]["assigned"]
+        who = self._student_label((a["g"], a["c"], a["idx"]))
+        note = "\n\n他會移到「被移除學生」分頁，之後可以在空位上按右鍵補回來，或按「復原上一動」。"
+        behind = self._people_behind(block, pos)
+        # 後面沒有人、或這個座位本身已經取消勾選(不該再坐人)，就沒有遞補的問題，只確認要不要移除。
+        if behind == 0 or not block.seats[pos]["enabled"]:
+            if not messagebox.askokcancel(
+                "移除此人", f"確定要移除 {who} 嗎？{note}", icon="warning", default="cancel", parent=parent_win,
+            ):
+                return False
+            shift = False
+        else:
+            answer = messagebox.askyesnocancel(
+                "移除此人",
+                f"要移除 {who}。\n\n同一直行後面還有 {behind} 個人，要讓他們都往前(講台方向)移一格，"
+                "把空位補起來嗎？\n\n"
+                "　是：移除，後面的人往前遞補\n"
+                "　否：移除，座位留空，其他人不動\n"
+                f"　取消：不移除{note}",
+                icon="warning", default="cancel", parent=parent_win,
+            )
+            if answer is None:
+                return False
+            shift = answer
+        self.remove_student(block, pos, shift)
+        return True
+
+    def remove_student(self, block, pos, shift):
+        """把座位上的人移到被移除名單。shift=True 時同一直行後面的人各往前一格。"""
+        a = block.seats[pos]["assigned"]
+        student = self.student_of(a)
+        student["removed"] = {
+            "room": f"{block.room_name()}教室 第{pos // COLS + 1}排第{pos % COLS + 1}行",
+            "time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        block.seats[pos]["assigned"] = None
+        if shift:
+            self._shift_column_forward(block, pos)
+        block.refresh_all()
+        self.rules_popup.load_selected_class()
+        self.room_popup.refresh_feasible_count()
+        self.commit(f"移除{student['name']}")
+
+    def restore_removed_student(self, key, block, pos):
+        """把被移除的學生補到 block 的第 pos 個座位。"""
+        g, c, i = key
+        student = self.classes[g][c].roster[i]
+        student["removed"] = None
+        block.seats[pos]["assigned"] = {"g": g, "c": c, "idx": i}
+        block.refresh_cell(pos)
+        block.update_count_label()
+        self.rules_popup.load_selected_class()
+        self.room_popup.refresh_feasible_count()
+        self.commit(f"補回{student['name']}")
+
+    def _clear_removed_from_seats(self):
+        """載入檔案後呼叫：座位表跟規則表是分開的檔案，可能載入「某人移除前」的座位表，
+        這時被移除的人會同時出現在座位上和被移除名單裡，以移除名單為準把座位清空。
+        載回整個資料夾時要等規則表也還原完才能呼叫，不然會用舊的移除名單誤清座位。"""
+        for row in self.classes:
+            for block in row:
+                hit = False
+                for seat in block.seats:
+                    student = self.student_of(seat["assigned"])
+                    if student is not None and student.get("removed"):
+                        seat["assigned"] = None
+                        hit = True
+                if hit:
+                    block.refresh_all()
+
+    def _build_removed_tab(self):
+        frame = tk.Frame(self.notebook, bg=BG, padx=12, pady=10)
+        self.notebook.add(frame, text="🗑 被移除學生")
+        self.removed_tab = frame
+        self.removed_summary = tk.Label(
+            frame, text="", bg=BG, fg="#374151", font=(FONT_NAME, 10, "bold"), anchor="w",
+        )
+        self.removed_summary.pack(fill="x")
+        tk.Label(
+            frame, text="要把人補回座位：到年級分頁，在任一個空位上按右鍵，從「從被移除名單補回」選人。",
+            bg=BG, fg="#6b7280", font=(FONT_NAME, 9), anchor="w",
+        ).pack(fill="x", pady=(2, 8))
+
+        table = tk.Frame(frame, bg=BG)
+        table.pack(fill="both", expand=True)
+        columns = (
+            ("grade", "年級", 90), ("cls", "班級", 70), ("seat", "座號", 60), ("name", "姓名", 140),
+            ("room", "移除前的座位", 280), ("time", "移除時間", 180),
+        )
+        style = ttk.Style()
+        style.configure("Removed.Treeview", font=(FONT_NAME, 10), rowheight=30)
+        style.configure("Removed.Treeview.Heading", font=(FONT_NAME, 10, "bold"))
+        self.removed_tree = ttk.Treeview(
+            table, columns=[col for col, _t, _w in columns], show="headings", style="Removed.Treeview",
+        )
+        for col, text, width in columns:
+            self.removed_tree.heading(col, text=text)
+            self.removed_tree.column(col, width=width, anchor="w" if col in ("name", "room") else "center")
+        scrollbar = ttk.Scrollbar(table, orient="vertical", command=self.removed_tree.yview)
+        self.removed_tree.configure(yscrollcommand=scrollbar.set)
+        self.removed_tree.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="left", fill="y")
+        self.refresh_removed_tab()
+
+    def refresh_removed_tab(self):
+        self.removed_tree.delete(*self.removed_tree.get_children())
+        keys = self.removed_keys()
+        for g, c, i in keys:
+            r = self.classes[g][c].roster[i]
+            self.removed_tree.insert("", "end", values=(
+                self.grade_labels[g].get(), f"{CLASS_CHARS[c]}班", f"{r['seatNo']:02d}",
+                r["name"], r["removed"]["room"], r["removed"]["time"],
+            ))
+        n = len(keys)
+        self.removed_summary.configure(text=f"目前共有 {n} 位被移除的學生" if n else "目前沒有被移除的學生")
+        self.notebook.tab(self.removed_tab, text=f"🗑 被移除學生({n})")
 
     def set_room_partner(self, g, c, partner):
         """把 c 班教室的配對對象設成 partner(整數班級索引)，或 partner=None 解除配對。
@@ -1224,7 +1680,7 @@ class App:
             cb = tk.Checkbutton(
                 grade_select_box, text=self.grade_labels[g].get(), variable=self.grade_roll_vars[g],
                 bg=PRIMARY_DARK, fg="white", selectcolor="#1d4ed8", activebackground=PRIMARY_DARK,
-                activeforeground="white", font=(FONT_NAME, 9),
+                activeforeground="white", font=(FONT_NAME, 9), command=lambda: self.commit("修改骰座位範圍"),
             )
             cb.pack(side="left", padx=4)
             self.grade_roll_checks.append(cb)
@@ -1243,14 +1699,20 @@ class App:
         )
         intl_mode_combo.pack(side="left")
         # 切換國際組分法會改變各班要排進考場的人數，教室用規則表的可行分組數要跟著更新。
-        intl_mode_combo.bind(
-            "<<ComboboxSelected>>",
-            lambda _e: getattr(self, "room_popup", None) and self.room_popup.refresh_feasible_count(),
-        )
+        def on_intl_mode_change(_event):
+            self.room_popup.refresh_feasible_count()
+            self.commit("修改國際組分法")
+
+        intl_mode_combo.bind("<<ComboboxSelected>>", on_intl_mode_change)
+
+        def on_highlight_change():
+            self.refresh_all_grades()
+            self.commit("切換標示國際組座位")
+
         self.highlight_intl_var = tk.BooleanVar(value=False)
         tk.Checkbutton(
             intl_mode_box, text="標示國際組座位", variable=self.highlight_intl_var,
-            command=self.refresh_all_grades,
+            command=on_highlight_change,
             bg=PRIMARY_DARK, fg="white", selectcolor="#1d4ed8", activebackground=PRIMARY_DARK,
             activeforeground="white", font=(FONT_NAME, 9),
         ).pack(side="left", padx=(8, 0))
@@ -1326,20 +1788,48 @@ class App:
                 block.frame.grid(row=r, column=c, sticky="n", padx=6, pady=6)
                 self.classes[g][class_idx] = block
 
+        self._build_removed_tab()
+
+        # 復原按鈕放在分頁標籤那一列右邊的空白處：工具列在預設視窗寬度下已經全滿，再塞一顆
+        # 會把左邊的按鈕擠出畫面；放這裡離座位表近，也不佔空間。
+        self.undo_box = tk.Frame(self.root, bg=BG)
+        self.undo_button = tk.Button(
+            self.undo_box, command=self.undo, bg="#f59e0b", fg="black", font=(FONT_NAME, 9, "bold"),
+            disabledforeground="#6b7280", activebackground="#fbbf24", relief="flat", bd=0, padx=12, pady=0,
+        )
+        self.redo_button = tk.Button(
+            self.undo_box, command=self.redo, bg="#93c5fd", fg="black", font=(FONT_NAME, 9, "bold"),
+            disabledforeground="#6b7280", activebackground="#bfdbfe", relief="flat", bd=0, padx=12, pady=0,
+        )
+        self.undo_button.pack(side="left", padx=(0, 6))
+        self.redo_button.pack(side="left")
+        self._place_undo_button()
+
+    def _place_undo_button(self):
+        self.undo_box.place(in_=self.notebook, relx=1.0, x=-8, y=0, anchor="ne")
+
+    def _set_grade_label(self, g, label):
+        """改年級名稱，並更新主畫面上所有用到它的地方。"""
+        self.grade_labels[g].set(label)
+        self.notebook.tab(g, text=label)
+        self.grade_roll_checks[g].configure(text=label)
+        for block in self.classes[g]:
+            block._update_podium_label()
+
     def _rename_grade_tab(self, event):
         try:
             idx = self.notebook.index(f"@{event.x},{event.y}")
         except tk.TclError:
             return
+        # 最後一頁是「被移除學生」，不是年級，不能改名。
+        if not isinstance(idx, int) or idx >= GRADE_COUNT:
+            return
         new_label = simpledialog.askstring("修改年級名稱", "年級名稱：", initialvalue=self.grade_labels[idx].get())
         if new_label and new_label.strip():
-            self.grade_labels[idx].set(new_label.strip())
-            self.notebook.tab(idx, text=new_label.strip())
+            self._set_grade_label(idx, new_label.strip())
             self.rules_popup.refresh_class_options()
             self.room_popup.refresh_grade_tabs()
-            self.grade_roll_checks[idx].configure(text=new_label.strip())
-            for block in self.classes[idx]:
-                block._update_podium_label()
+            self.commit("修改年級名稱")
 
     # ---------------- 檔案存取 ----------------
     # ---- 座位表／學生個人規則表／教室規則表：共用的「打包」「套用」邏輯 ----
@@ -1384,11 +1874,7 @@ class App:
         labels = data.get("gradeLabels")
         if isinstance(labels, list) and len(labels) == GRADE_COUNT:
             for i, lbl in enumerate(labels):
-                self.grade_labels[i].set(lbl)
-                self.notebook.tab(i, text=lbl)
-                self.grade_roll_checks[i].configure(text=lbl)
-                for block in self.classes[i]:
-                    block._update_podium_label()
+                self._set_grade_label(i, lbl)
 
         grades = data.get("grades", [])
         if len(grades) == GRADE_COUNT:
@@ -1452,9 +1938,13 @@ class App:
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             self._apply_seat_table_data(data)
+            self._clear_removed_from_seats()
+            self.commit("載入座位表")
             messagebox.showinfo("完成", f"座位表已載入：\n{path}")
         except Exception as e:
             messagebox.showerror("載入失敗", str(e))
+        finally:
+            self.commit("載入座位表")  # 載入到一半才出錯時，已經改掉的部分也要能復原
 
     def save_rule_table(self):
         path = filedialog.asksaveasfilename(
@@ -1475,9 +1965,13 @@ class App:
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             self._apply_rule_table_data(data)
+            self._clear_removed_from_seats()
+            self.commit("載入學生個人規則表")
             messagebox.showinfo("完成", f"學生個人規則表已載入：\n{path}")
         except Exception as e:
             messagebox.showerror("載入失敗", str(e))
+        finally:
+            self.commit("載入學生個人規則表")
 
     def load_student_list_excel(self):
         if openpyxl is None:
@@ -1513,12 +2007,16 @@ class App:
             self.rules_popup.load_selected_class()
             self.room_popup.refresh_feasible_count()
 
+            self.commit("載入學生名單")
+
             msg = f"已匯入 {imported} 位學生姓名。"
             if skipped:
                 msg += f"\n有 {skipped} 筆資料因為年級/班級/座號對不上(需為{CLASS_COUNT}班、座號1~{TOTAL})而被跳過。"
             messagebox.showinfo("匯入完成", msg)
         except Exception as e:
             messagebox.showerror("載入失敗", str(e))
+        finally:
+            self.commit("載入學生名單")
 
     def _import_student_list_by_grade_sheets(self, wb, grade_sheet_names):
         """新格式(如「115-1國中各分組名單」)：每個年級各自一個分頁，分頁名稱
@@ -1570,6 +2068,7 @@ class App:
                 roster_entry["name"] = str(name).strip()
                 roster_entry["gender"] = str(gender).strip() if gender is not None else ""
                 roster_entry["is_international"] = bool(intl and "國際" in str(intl))
+                roster_entry["removed"] = None  # 重新載入名單，名單上有的人就不算被移除了
                 imported += 1
                 touched_grades.add(g)
 
@@ -1632,6 +2131,7 @@ class App:
             roster_entry = self.classes[g][c].roster[seat_no - 1]
             roster_entry["name"] = str(name).strip()
             roster_entry["gender"] = str(gender).strip() if gender is not None else ""
+            roster_entry["removed"] = None
             imported += 1
             touched_grades.add(g)
 
@@ -1660,6 +2160,7 @@ class App:
             return
 
         try:
+            self.undo_box.place_forget()  # 按鈕疊在分頁列上，不要一起截進去
             self.root.lift()
             self.root.focus_force()
             self.root.update()
@@ -1675,6 +2176,8 @@ class App:
             messagebox.showinfo("完成", f"座位表截圖已儲存(放大兩倍，{w * 2} x {h * 2})：\n{path}")
         except Exception as e:
             messagebox.showerror("截圖失敗", str(e))
+        finally:
+            self._place_undo_button()
 
     def export_roll_word_report(self):
         """把「骰座位範圍」勾選的年級、每個年級 6 個教室的座位表各截一張圖，
@@ -1789,6 +2292,7 @@ class App:
     TABLE_PAGE_W, TABLE_PAGE_H, TABLE_MARGIN = 297, 210, 12  # A4 橫向，單位 mm
     TABLE_SEAT_MAX_W, TABLE_MIN_GAP = 40, 3                  # 座位最寬 / 直行間走道最窄(mm)
     TABLE_TOP_ROW_H, TABLE_NAME_ROW_H = 8, 11                # 座位上排(班級字/座號) / 下排(姓名)高度(mm)
+    TABLE_SEAT_AREA_H = 142                                  # 整個座位表最高(mm)，超過就把每一排等比例縮矮
 
     @staticmethod
     def _docx_run(paragraph, text, size, bold=False, color=None):
@@ -1918,9 +2422,13 @@ class App:
             widths += [seat_w / 2, seat_w / 2]
             if k < span - 1:
                 widths.append(gap)
+        # 座位表下方還要留位置印人員組成，8 排座位的教室照原本的列高會多擠出一頁，
+        # 所以總高度超過上限時把每一排縮矮一點；7 排以下的教室不受影響。
+        row_h = self.TABLE_TOP_ROW_H + self.TABLE_NAME_ROW_H
+        scale = min(1, self.TABLE_SEAT_AREA_H / (n_rows * row_h))
         heights = []
         for _ in range(n_rows):
-            heights += [self.TABLE_TOP_ROW_H, self.TABLE_NAME_ROW_H]
+            heights += [self.TABLE_TOP_ROW_H * scale, self.TABLE_NAME_ROW_H * scale]
         table = self._docx_table(doc, widths, heights)
 
         # 先把所有格子(含走道)的框線清掉，再一格一格畫座位。
@@ -1953,6 +2461,13 @@ class App:
                     self._docx_cell_borders(top_l, top=True, left=True)
                     self._docx_cell_borders(top_r, top=True, right=True)
                     self._docx_cell_borders(name_cell, left=True, bottom=True, right=True)
+
+        # 人員組成印在座位表下方，跟畫面上的位置一樣；直接用畫面上那行字，兩邊才不會不一致。
+        self._docx_spacer(doc, 4)
+        comp = self._docx_table(doc, [usable_w], [7])
+        comp_p = comp.cell(0, 0).paragraphs[0]
+        comp_p.alignment = WD_ALIGN_PARAGRAPH.LEFT
+        self._docx_run(comp_p, block.composition_label.cget("text"), 11, bold=True)
 
     def export_word_table_report(self):
         """「骰座位範圍」勾選的年級，每間教室一頁(A4 橫向)，用 Word 表格排出座位表。"""
@@ -2034,7 +2549,7 @@ class App:
                 grade_num = GRADE_NUMBERS[g]
                 for c in range(CLASS_COUNT):
                     for student in self.classes[g][c].roster:
-                        if not student["name"].strip():
+                        if not student["name"].strip() or student.get("removed"):
                             continue
                         ws.append([
                             f"{grade_num:02d}",
@@ -2158,7 +2673,8 @@ class App:
 
     def load_roll_result_folder(self):
         """載回「匯出骰完教室名單」產生的資料夾：選那份 Excel，會自動從同一個
-        資料夾找回當初一起備份的座位表／學生個人規則表／教室規則表並整套還原。"""
+        資料夾找回當初一起備份的座位表／學生個人規則表／教室規則表並整套還原。
+        最早期的版本只有一份 Excel、沒有備份，這時改用 Excel 的內容排回座位。"""
         path = filedialog.askopenfilename(
             title="選擇要載回的「骰完教室名單.xlsx」", filetypes=[("Excel 檔案", "*.xlsx")],
         )
@@ -2192,12 +2708,99 @@ class App:
             else:
                 missing.append("教室規則表")
 
+            excel_note = ""
+            if not os.path.exists(seat_path):
+                if openpyxl is None:
+                    raise ValueError("這個資料夾沒有座位表備份，要改從 Excel 還原，但是缺少 openpyxl 套件。")
+                count = self._apply_roll_result_excel(path)
+                restored.append("Excel 裡的座位")
+                excel_note = (
+                    f"\n\n因為沒有座位表備份，改用 Excel 把 {count} 位學生照「試場編號」依序排進目前有勾選的座位。"
+                    "每個人的教室和試場編號跟 Excel 一樣，但 Excel 沒有記錄空位在哪裡，"
+                    "實際坐在第幾排第幾行可能跟當初不同，請核對。"
+                )
+            self._clear_removed_from_seats()
+            self.rules_popup.load_selected_class()
+            self.room_popup.refresh_feasible_count()
+            self.commit("載回骰完教室名單")
+
             msg = f"已從資料夾載回：{folder}\n還原了：{'、'.join(restored) if restored else '(無)'}"
             if missing:
                 msg += f"\n這個資料夾裡找不到：{'、'.join(missing)}(可能被移動或刪除了)"
-            messagebox.showinfo("載回完成", msg)
+            messagebox.showinfo("載回完成", msg + excel_note)
         except Exception as e:
             messagebox.showerror("載回失敗", str(e))
+        finally:
+            self.commit("載回骰完教室名單")
+
+    def _apply_roll_result_excel(self, path):
+        """只有「骰完教室名單.xlsx」、沒有座位表備份時，用 Excel 的內容還原姓名、性別和座位，
+        回傳排了幾個人。試場編號 = 教室裡第幾個有坐人的座位，所以同一間教室的人依編號
+        放進前面幾個有勾選的座位，再匯出時編號就會一樣。"""
+        wb = openpyxl.load_workbook(path, data_only=True)
+        ws = wb["骰完教室名單"] if "骰完教室名單" in wb.sheetnames else wb.worksheets[0]
+        rows = list(ws.iter_rows(values_only=True))
+        header = [str(v or "") for v in rows[0]] if rows else []
+
+        def find_col(*names):
+            # 表頭帶有說明文字，例如「年級(2碼)」，只比對括號前面。
+            return next((i for i, v in enumerate(header) if v.split("(")[0].strip() in names), None)
+
+        cols = {k: find_col(k) for k in ("年級", "班級", "座號", "姓名", "試場", "試場編號")}
+        missing = [k for k, i in cols.items() if i is None]
+        if missing:
+            raise ValueError(f"這份 Excel 缺少欄位：{'、'.join(missing)}，不是「骰完教室名單」。")
+        gender_col = find_col("性別")
+
+        # 先全部讀完、確認沒問題才開始改資料，中途遇到看不懂的列就不會留下改到一半的座位。
+        students, rooms = {}, {}
+        for n, row in enumerate(rows[1:], start=2):
+            if row[cols["姓名"]] is None or not str(row[cols["姓名"]]).strip():
+                continue
+            try:
+                g = GRADE_NUMBERS.index(int(row[cols["年級"]]))
+                c, i = int(row[cols["班級"]]) - 1, int(row[cols["座號"]]) - 1
+                room = int(row[cols["試場"]])
+                room_g, room_c = GRADE_NUMBERS.index(room // 100), room % 100 - 1
+                seq = int(row[cols["試場編號"]])
+            except (TypeError, ValueError):
+                raise ValueError(f"Excel 第 {n} 列的年級／班級／座號／試場資料看不懂。")
+            if not (0 <= c < CLASS_COUNT and 0 <= room_c < CLASS_COUNT and 0 <= i < TOTAL):
+                raise ValueError(f"Excel 第 {n} 列的班級／座號／試場超出範圍。")
+            if (g, c, i) in students:
+                raise ValueError(f"Excel 第 {n} 列的學生重複出現。")
+            gender = str(row[gender_col]).strip() if gender_col is not None and row[gender_col] is not None else ""
+            students[(g, c, i)] = (str(row[cols["姓名"]]).strip(), {"1": "男", "2": "女"}.get(gender, ""))
+            rooms.setdefault((room_g, room_c), []).append((seq, (g, c, i)))
+        for (room_g, room_c), people in rooms.items():
+            if len(people) > TOTAL:
+                raise ValueError(f"試場 {GRADE_NUMBERS[room_g]}{room_c + 1:02d} 超過 {TOTAL} 人。")
+
+        for (g, c, i), (name, gender) in students.items():
+            entry = self.classes[g][c].roster[i]
+            entry["name"], entry["gender"], entry["removed"] = name, gender, None
+        room_grades = {g for g, _c in rooms}
+        for g in range(GRADE_COUNT):
+            for block in self.classes[g]:
+                for seat in block.seats:
+                    a = seat["assigned"]
+                    if g in room_grades or (a is not None and (a["g"], a["c"], a["idx"]) in students):
+                        seat["assigned"] = None
+        for (room_g, room_c), people in rooms.items():
+            seats = self.classes[room_g][room_c].seats
+            enabled = [p for p in READING_ORDER if seats[p]["enabled"]]
+            # 目前勾選的座位比 Excel 的人數少：把最前面還沒勾的座位打開到夠坐為止。
+            for p in READING_ORDER:
+                if len(enabled) >= len(people):
+                    break
+                if not seats[p]["enabled"]:
+                    seats[p]["enabled"] = True
+                    enabled.append(p)
+            enabled.sort(key=READING_ORDER_RANK.get)
+            for p, (_seq, (g, c, i)) in zip(enabled, sorted(people)):
+                seats[p]["assigned"] = {"g": g, "c": c, "idx": i}
+        self.refresh_all_grades()
+        return len(students)
 
     # ---------------- 教室規則表(混班設定)存取 ----------------
     def save_room_config_table(self):
@@ -2219,9 +2822,12 @@ class App:
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             self._apply_room_config_data(data)
+            self.commit("載入教室規則表")
             messagebox.showinfo("完成", f"教室規則表已載入：\n{path}")
         except Exception as e:
             messagebox.showerror("載入失敗", str(e))
+        finally:
+            self.commit("載入教室規則表")
 
     # ---------------- 全部教室一起骰 ----------------
     def selected_grades(self):
@@ -2245,6 +2851,7 @@ class App:
         warnings = []
         for g in grades:
             warnings.extend(self._roll_grade(g))
+        self.commit("骰座位")
 
         grade_names = "、".join(self.grade_labels[g].get() for g in grades)
         if warnings:
