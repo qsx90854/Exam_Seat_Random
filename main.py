@@ -56,6 +56,8 @@ GRADE_NUMBERS = [7, 8, 9]
 INTL_MODE_SCHOOL = "校內考(須排國際組)"
 INTL_MODE_VENDOR = "廠商考(不排國際組)"
 INTL_MODE_OPTIONS = [INTL_MODE_SCHOOL, INTL_MODE_VENDOR]
+# 存檔時用固定代碼，不直接存上面的顯示文字，以後改文字時舊檔才認得出來。
+INTL_MODE_CODES = {"school": INTL_MODE_SCHOOL, "vendor": INTL_MODE_VENDOR}
 
 def _build_pairing_catalog():
     """把 6 班兩兩配對成 3 對的所有可能組合固定編號 1~15 號，順序不會變，
@@ -1940,6 +1942,9 @@ class App:
     def _build_rule_table_data(self):
         return {
             "gradeLabels": [v.get() for v in self.grade_labels],
+            # 國際組分法以前沒有存：用「廠商考」骰的名單載回來會變成預設的「校內考」，
+            # 一重骰就把國際組也排進教室。
+            "intlMode": next(k for k, v in INTL_MODE_CODES.items() if v == self.intl_mode_var.get()),
             "grades": [
                 {"classes": [self.classes[g][c].roster_to_dict() for c in range(CLASS_COUNT)]}
                 for g in range(GRADE_COUNT)
@@ -1963,6 +1968,10 @@ class App:
                 if len(classes) == CLASS_COUNT:
                     for c, roster_list in enumerate(classes):
                         self.classes[g][c].roster_from_dict(roster_list)
+
+        # 舊檔沒有 intlMode，維持目前畫面上的選擇。
+        if data.get("intlMode") in INTL_MODE_CODES:
+            self.intl_mode_var.set(INTL_MODE_CODES[data["intlMode"]])
 
         room_configs = data.get("roomConfigs", [])
         self._apply_room_configs_list(room_configs)
@@ -2807,11 +2816,32 @@ class App:
             msg = f"已從資料夾載回：{folder}\n還原了：{'、'.join(restored) if restored else '(無)'}"
             if missing:
                 msg += f"\n這個資料夾裡找不到：{'、'.join(missing)}(可能被移動或刪除了)"
-            messagebox.showinfo("載回完成", msg + excel_note)
+            messagebox.showinfo("載回完成", msg + excel_note + self._intl_mode_hint())
         except Exception as e:
             messagebox.showerror("載回失敗", str(e))
         finally:
             self.commit("載回骰完教室名單")
+
+    def _intl_mode_hint(self):
+        """舊名單沒有存國際組分法。如果載回來的國際組學生全部都沒有座位、畫面上選的卻是
+        「校內考」，多半是當初用「廠商考」骰的，提醒老師自己切換(只是推測，不自動改)。"""
+        if self.intl_mode_var.get() != INTL_MODE_SCHOOL:
+            return ""
+        total = sum(
+            1 for row in self.classes for block in row for i in block.rollable_indices()
+            if block.roster[i].get("is_international")
+        )
+        seated = sum(
+            1 for row in self.classes for block in row for s in block.seats
+            if (self.student_of(s["assigned"]) or {}).get("is_international")
+        )
+        if total == 0 or seated > 0:
+            return ""
+        return (
+            f"\n\n注意：這份名單裡的 {total} 位國際組學生都沒有座位，當初可能是用「廠商考」骰的，"
+            "但目前右上角選的是「校內考」。如果要重新骰座位，請先把「國際組分法」改成「廠商考」，"
+            "不然國際組會被排進教室。"
+        )
 
     def _apply_roll_result_excel(self, path):
         """只有「骰完教室名單.xlsx」、沒有座位表備份時，用 Excel 的內容還原姓名、性別和座位，

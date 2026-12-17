@@ -18,7 +18,7 @@ build.bat                         # PyInstaller 打包成 dist\ExamSeatRandom.ex
 
 openpyxl / Pillow / python-docx 都是 optional import，缺套件時對應功能跳出提示，不會讓程式掛掉。
 
-發佈版本慣例：打包好的 exe 放進 `exam-seat-random-vX00\ExamSeatRandomVX00.exe`，再壓成同名 `.7z`(目前到 v300)。
+發佈版本慣例：打包好的 exe 放進 `exam-seat-random-vX00\ExamSeatRandomVX00.exe`，再壓成同名 `.7z`(目前到 v700)。
 
 ## 架構重點
 
@@ -55,7 +55,7 @@ openpyxl / Pillow / python-docx 都是 optional import，缺套件時對應功�
 
 ### 存檔格式(全部是 JSON / xlsx，由 UI 存取)
 - 座位表：`{"rows","cols","grades":[{"classes":[seats...]}]}`
-- 學生個人規則表：`gradeLabels` + 每班 roster + `roomConfigs`
+- 學生個人規則表：`gradeLabels` + `intlMode`(`school`/`vendor`，舊檔沒有) + 每班 roster + `roomConfigs`
 - 教室規則表：`{"roomConfigs":[{grade,class,enabled,source_a,source_b,mode}]}`
 - 匯出骰完教室名單：建立 `骰完教室名單_<timestamp>\` 資料夾，裡面放 Excel 和上面三份 JSON 的備份。「載回骰完教室名單」靠這些備份把整套狀態還原；沒有座位表備份時(最早期只有 Excel)改由 `_apply_roll_result_excel` 照試場編號排回座位。
 - 學生名單 Excel 匯入支援兩種格式：新格式是 `G7/G8/G9` 分頁，用表頭文字動態找欄位；舊格式是單一「學生名單」分頁。
