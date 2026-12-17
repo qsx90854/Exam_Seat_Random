@@ -1,0 +1,4 @@
+pyinstaller
+openpyxl
+Pillow
+python-docx

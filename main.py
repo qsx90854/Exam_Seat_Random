@@ -1,0 +1,2735 @@
+"""教室座位隨機安排產生器 - 多年級/多班級 UI (Tkinter)"""
+
+import ctypes
+import datetime
+import itertools
+import json
+import os
+import random
+import re
+import shutil
+import sys
+import tempfile
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox, simpledialog
+
+try:
+    import openpyxl
+except ImportError:
+    openpyxl = None
+
+try:
+    from PIL import Image, ImageGrab
+except ImportError:
+    Image = None
+    ImageGrab = None
+
+try:
+    import docx
+    from docx.enum.section import WD_ORIENT
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT, WD_ROW_HEIGHT_RULE, WD_TABLE_ALIGNMENT
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    from docx.shared import Mm, Pt, RGBColor
+except ImportError:
+    docx = None
+
+ROWS, COLS = 8, 8
+TOTAL = ROWS * COLS
+# 匯出「試場編號」用的讀取順序：最左上是第1個，再來是往下一格(同一直行)，
+# 一直行讀完才換下一行，所以是直行優先(先欄後列)，不是一般閱讀習慣的先列後欄。
+READING_ORDER = [r * COLS + c for c in range(COLS) for r in range(ROWS)]
+# 座位在 READING_ORDER 裡排第幾個(0 = 試場編號最前面、TOTAL-1 = 最後面)，國際組
+# 學生「無條件排在原班級最後面的位置」就是照試場編號的順序從後面保留座位。
+READING_ORDER_RANK = {pos: rank for rank, pos in enumerate(READING_ORDER)}
+GRADE_COUNT = 3
+CLASS_COUNT = 6
+CLASS_CHARS = ["忠", "孝", "仁", "愛", "信", "義"]
+DEFAULT_GRADE_LABELS = ["七年級", "八年級", "九年級"]
+# UI 上的分頁(年級索引 0/1/2)實際對應國中七/八/九年級，匯出 Excel 的年級/試場
+# 編號都要用這個真實年級數字，不是分頁索引也不是分頁上可能被改掉的顯示文字。
+GRADE_NUMBERS = [7, 8, 9]
+# 國際組分法：校內考需要幫國際組學生在原班級教室留最後面的位置；廠商考的
+# 國際組學生不用考，完全不排進考場(跟獨立考場一樣)。
+INTL_MODE_SCHOOL = "校內考(須排國際組)"
+INTL_MODE_VENDOR = "廠商考(不排國際組)"
+INTL_MODE_OPTIONS = [INTL_MODE_SCHOOL, INTL_MODE_VENDOR]
+
+def _build_pairing_catalog():
+    """把 6 班兩兩配對成 3 對的所有可能組合固定編號 1~15 號，順序不會變，
+    這樣不管什麼時候按自動選擇對應，都可以用「第幾號配對」來指出結果。
+    每個班級的來源1固定是自己，只有來源2(配對對象)是可以改的，而且一定
+    是雙向的(A 配 B，B 也自動配 A)，所以整體結構就是「把 6 班兩兩分組」。
+    """
+    def matchings(elements):
+        if not elements:
+            yield []
+            return
+        first = elements[0]
+        rest = elements[1:]
+        for i in range(len(rest)):
+            partner = rest[i]
+            remaining = rest[:i] + rest[i + 1:]
+            for sub in matchings(remaining):
+                yield [(first, partner)] + sub
+
+    return list(matchings(list(range(CLASS_COUNT))))
+
+
+PAIRING_CATALOG = _build_pairing_catalog()
+
+FONT_NAME = "Microsoft JhengHei"
+BG = "#f2f4f7"
+PRIMARY = "#2563eb"
+PRIMARY_DARK = "#1d4ed8"
+SEAT_ON = "#16a34a"
+SEAT_OFF = "#d1d5db"
+BORDER = "#d9dee4"
+TEXT_BLUE = "#000000"  # 座位格文字顏色，原本是藍色，改成黑色比較清楚(變數名稱沿用，沒特別改)
+CELL_BG_ON = "white"
+INTL_HIGHLIGHT_BG = "#fde68a"  # 勾選「標示國際組座位」時，國際組學生座位的底色
+CELL_BG_OFF = "#e5e7eb"
+SHOW_RESET_BUTTON = False  # 「還原」按鈕先隱藏，暫時用不到；要恢復顯示改成 True 即可
+
+
+CELL_W, CELL_H = 76, 44
+GRID_PAD = 1  # 座位畫布四周的留白，避免最外圈的框線被裁掉
+
+
+class ClassBlock:
+    """一個班級的 8x8 座位表：每格顯示 班級中文字 + 座號 + 姓名，並保留勾選功能。
+
+    用單一 Canvas 畫整個 8x8 格線(而不是每格用一堆 Frame/Label/Checkbutton),
+    因為 3 年級 x 6 班 x 64 格如果每格都是好幾個小元件，元件總數會破萬，
+    Tkinter 在畫面還沒完全重繪完之前截圖/操作就會看到大片黑色方塊的殘影。
+    """
+
+    def __init__(self, parent, app, grade_idx, class_idx):
+        self.app = app
+        self.grade_idx = grade_idx
+        self.class_idx = class_idx
+        self.class_char = CLASS_CHARS[class_idx]
+
+        # 座位(物理位置)：是否啟用、目前指派的學生({"g":年級,"c":班級,"idx":名冊索引}，None = 尚未排定)
+        # 預設每個座位指向「自己班級」同序號的名冊，等於沒有混班。
+        self.seats = [{"enabled": True, "assigned": {"g": grade_idx, "c": class_idx, "idx": i}} for i in range(TOTAL)]
+        # 名冊(學生身分)：座號固定 1~64、姓名可編輯；性別從 Excel 匯入時一併帶入，
+        # 只用來給「匯出骰完教室名單」標性別代碼，UI 不提供編輯。
+        # 個人規則：
+        #   stay_home    留在原班：骰座位時一定要留在自己班級的教室，不能被分去配對班的教室
+        #   separate_room 獨立考場：骰座位時完全不用幫他排進任何教室
+        #   avoid_with   不與特定人士同考場：存對方的「年級班級座號」代碼(如 "70101")清單
+        # is_international 是否為國際組學生(從 Excel「國際」欄位匯入)，校內考模式下
+        # 骰座位時會無條件排到原班級教室最後面的位置，詳見 App._roll_grade。
+        self.roster = [
+            {
+                "seatNo": i + 1, "name": "", "gender": "",
+                "stay_home": False, "separate_room": False, "avoid_with": [],
+                "is_international": False,
+            }
+            for i in range(TOTAL)
+        ]
+
+        self.frame = tk.Frame(parent, bg="white", highlightthickness=1, highlightbackground=BORDER)
+
+        header = tk.Frame(self.frame, bg="white")
+        header.pack(side="top", fill="x")
+        # 用 grid 做左右對稱的空白欄位，中間的班級名稱才會是真正置中，
+        # 不會因為右邊的人數文字把它推偏。
+        header.columnconfigure(0, weight=1)
+        header.columnconfigure(1, weight=0)
+        header.columnconfigure(2, weight=1)
+
+        # 班級顯示文字可以雙擊改成任何文字(預設「忠班」這種)，置中顯示。
+        self.class_label_text = f"{self.class_char}班(可雙擊編輯)"
+        self.class_label = tk.Label(
+            header, text=self.class_label_text, bg="white", fg="black",
+            font=(FONT_NAME, 10, "bold"), cursor="xterm",
+        )
+        self.class_label.grid(row=0, column=1, pady=3)
+        self.class_label.bind("<Double-Button-1>", self._edit_class_label)
+
+        # 右側區塊(人數 + 選擇性顯示的還原按鈕)放在最右側。
+        right_box = tk.Frame(header, bg="white")
+        right_box.grid(row=0, column=2, sticky="e")
+
+        self.count_label = tk.Label(
+            right_box, text="", bg="white", fg="#4b5563", font=(FONT_NAME, 9, "bold"),
+        )
+        self.count_label.pack(side="left", padx=(0, 8), pady=3)
+
+        self.reset_button = tk.Button(
+            right_box, text="還原", font=(FONT_NAME, 8), bd=0, padx=4,
+            command=self.reset_order, cursor="hand2",
+        )
+        if SHOW_RESET_BUTTON:
+            self.reset_button.pack(side="left", padx=(0, 2), pady=2)
+
+        # 講台橫幅：直接依「年級+班級」自動產生，例如「七年忠班講台」，不能手動改。
+        self.podium_label = tk.Label(
+            self.frame, bg="#9ca3af", fg="white", font=(FONT_NAME, 10, "bold"),
+        )
+        self.podium_label.pack(side="top", fill="x", padx=3, pady=(3, 6))
+        self._update_podium_label()
+
+        # 畫布四周各多留 GRID_PAD 像素：最右、最下那條外框線剛好畫在格子座標的
+        # 邊界上，畫布如果剛好等寬等高，那條線會落在畫布外面被裁掉。
+        self.canvas = tk.Canvas(
+            self.frame, width=COLS * CELL_W + 2 * GRID_PAD, height=ROWS * CELL_H + 2 * GRID_PAD,
+            bg="white", highlightthickness=0,
+        )
+        self.canvas.pack(side="top", padx=3, pady=3)
+        self.canvas.bind("<Button-1>", self._on_canvas_click)
+        self.canvas.bind("<Button-3>", self._on_canvas_right_click)
+
+        self.cell_items = []
+        self._build_cells()
+        self.refresh_all()
+
+    # ---- 建立格線 ----
+    def _build_cells(self):
+        for i in range(TOTAL):
+            bg_id = self.canvas.create_rectangle(0, 0, 0, 0, outline="black", fill=CELL_BG_ON, width=1)
+            line_ids = [self.canvas.create_line(0, 0, 0, 0, fill="black") for _ in range(2)]
+            topleft_id = self.canvas.create_text(
+                0, 0, text=self.class_char, font=(FONT_NAME, 8, "bold"), fill=TEXT_BLUE,
+            )
+            topright_id = self.canvas.create_text(0, 0, text="", font=(FONT_NAME, 8, "bold"), fill=TEXT_BLUE)
+            name_id = self.canvas.create_text(0, 0, text="", font=(FONT_NAME, 10, "bold"), fill=TEXT_BLUE)
+            self.cell_items.append({
+                "bg": bg_id, "topleft": topleft_id, "topright": topright_id,
+                "name": name_id, "lines": line_ids,
+            })
+        self._column_layout = None
+        self.apply_layout()
+
+    def _place_cell(self, i, x0, x1):
+        """把第 i 格的所有圖形放到 x0~x1 這個寬度(列的高度固定)。"""
+        items = self.cell_items[i]
+        x0, x1 = x0 + GRID_PAD, x1 + GRID_PAD
+        y0 = (i // COLS) * CELL_H + GRID_PAD
+        y1 = y0 + CELL_H
+        y_split = y0 + int(CELL_H * 0.4)
+        y_top_mid = y0 + (y_split - y0) / 2
+        # 上排分兩欄：[班級字] [座號]；下排整排放姓名
+        text_mid = (x0 + x1) / 2
+
+        self.canvas.coords(items["bg"], x0, y0, x1, y1)
+        mid_line, split_line = items["lines"]
+        self.canvas.coords(mid_line, text_mid, y0, text_mid, y_split)
+        self.canvas.coords(split_line, x0, y_split, x1, y_split)
+        self.canvas.coords(items["topleft"], (x0 + text_mid) / 2, y_top_mid)
+        self.canvas.coords(items["topright"], (text_mid + x1) / 2, y_top_mid)
+        self.canvas.coords(items["name"], (x0 + x1) / 2, y_split + (y1 - y_split) / 2)
+
+    def _column_has_content(self, col):
+        for r in range(ROWS):
+            seat = self.seats[r * COLS + col]
+            student = self.app.student_of(seat["assigned"])
+            if seat["enabled"] or (student is not None and student["name"].strip()):
+                return True
+        return False
+
+    def apply_layout(self):
+        """決定每個直行畫在哪裡。平常 8 個直行固定等寬；列印模式(匯出 Word)時，
+        最左、最右整行沒東西可畫的直行拿掉，剩下的直行以講台中心平均散開、
+        每行稍微加寬，座位表才不會整體偏一邊。中間整行空著的直行照樣保留。"""
+        total_w = COLS * CELL_W
+        layout = [(c * CELL_W, (c + 1) * CELL_W) for c in range(COLS)]
+        if self.app.print_mode:
+            used = [c for c in range(COLS) if self._column_has_content(c)]
+            if used:
+                first, last = used[0], used[-1]
+                span = last - first + 1
+                slot = total_w / span
+                cell_w = min(slot, CELL_W * 1.2)
+                layout = [(0, 0)] * COLS
+                for k, c in enumerate(range(first, last + 1)):
+                    x0 = slot * k + (slot - cell_w) / 2
+                    layout[c] = (x0, x0 + cell_w)
+        if layout == self._column_layout:
+            return
+        self._column_layout = layout
+        for i in range(TOTAL):
+            x0, x1 = layout[i % COLS]
+            self._place_cell(i, x0, x1)
+
+    # ---- 互動 ----
+    def _on_canvas_click(self, event):
+        c, r = (event.x - GRID_PAD) // CELL_W, (event.y - GRID_PAD) // CELL_H
+        if 0 <= r < ROWS and 0 <= c < COLS:
+            i = r * COLS + c
+            self.seats[i]["enabled"] = not self.seats[i]["enabled"]
+            self.refresh_cell(i)
+            self.update_count_label()
+            room_popup = getattr(self.app, "room_popup", None)
+            if room_popup is not None:
+                room_popup.refresh_feasible_count()
+
+    def _on_canvas_right_click(self, event):
+        c, r = (event.x - GRID_PAD) // CELL_W, (event.y - GRID_PAD) // CELL_H
+        if not (0 <= r < ROWS and 0 <= c < COLS):
+            return
+        i = r * COLS + c
+        student = self.app.student_of(self.seats[i]["assigned"])
+        occupied = student is not None and student["name"].strip() != ""
+        if not occupied and not self.seats[i]["enabled"]:
+            return
+        self.app.open_seat_dialog(self, i, event.x_root, event.y_root)
+
+    def _update_podium_label(self):
+        grade_prefix = self.app.grade_labels[self.grade_idx].get()
+        if grade_prefix.endswith("級"):
+            grade_prefix = grade_prefix[:-1]
+        self.podium_label.configure(text=f"{grade_prefix}{self.class_char}班講台")
+
+    def _edit_class_label(self, _event=None):
+        new_text = simpledialog.askstring(
+            "編輯班級顯示文字", "輸入要顯示的班級名稱：", initialvalue=self.class_label_text,
+        )
+        if new_text and new_text.strip():
+            self.class_label_text = new_text.strip()
+            self.class_label.configure(text=self.class_label_text)
+
+    def update_count_label(self):
+        # 顯示「骰進這間教室的人數」，不是座位(容量)總數：要有指派到的座位、
+        # 而且那個座位對應的學生真的有填姓名，才算一個人。
+        count = 0
+        for s in self.seats:
+            assigned = s["assigned"]
+            if assigned is None or not s["enabled"]:
+                continue
+            if assigned["g"] == self.grade_idx and assigned["c"] == self.class_idx:
+                student = self.roster[assigned["idx"]]
+            else:
+                student = self.app.get_class(assigned["g"], assigned["c"]).roster[assigned["idx"]]
+            if student["name"].strip():
+                count += 1
+        self.count_label.configure(text=f"({count}人)")
+
+    def named_indices(self):
+        return [i for i, r in enumerate(self.roster) if r["name"].strip() != ""]
+
+    def rollable_indices(self):
+        """有填姓名、沒有勾選「獨立考場」的學生才需要骰進某間教室的座位；
+        廠商考模式下國際組學生也不排進考場。"""
+        skip_intl = self.app.intl_mode_var.get() == INTL_MODE_VENDOR
+        return [
+            i for i, r in enumerate(self.roster)
+            if r["name"].strip() != "" and not r.get("separate_room", False)
+            and not (skip_intl and r.get("is_international", False))
+        ]
+
+    def reset_order(self):
+        for i, s in enumerate(self.seats):
+            s["assigned"] = {"g": self.grade_idx, "c": self.class_idx, "idx": i}
+        self.refresh_all()
+
+    # ---- 繪製 ----
+    def refresh_cell(self, i):
+        seat = self.seats[i]
+        items = self.cell_items[i]
+        assigned = seat["assigned"]
+
+        student = None
+        if assigned is not None:
+            if assigned["g"] == self.grade_idx and assigned["c"] == self.class_idx:
+                student = self.roster[assigned["idx"]]
+            else:
+                student = self.app.get_class(assigned["g"], assigned["c"]).roster[assigned["idx"]]
+
+        if student is not None and student["name"].strip():
+            # 只有真的骰進一個有填姓名的學生，才顯示他原班級的中文字；
+            # 單純指到一個還沒填姓名的名冊格(預設身分對應)不算數。
+            topleft_text = CLASS_CHARS[assigned["c"]]
+            seatno_text = f"{student['seatNo']:02d}"
+            name = student["name"]
+            name_text = (name[:4] + "…") if len(name) > 4 else name
+        else:
+            topleft_text = ""
+            seatno_text = "--"
+            name_text = ""
+
+        enabled = seat["enabled"]
+        highlight = (
+            enabled and student is not None and student["name"].strip()
+            and student.get("is_international", False) and self.app.highlight_intl_var.get()
+        )
+        bg = INTL_HIGHLIGHT_BG if highlight else (CELL_BG_ON if enabled else CELL_BG_OFF)
+        fg = TEXT_BLUE if enabled else "#4b5563"
+
+        # 列印模式(匯出 Word 截圖時)：沒坐人的座位裡面全白；有勾選的留外框，
+        # 沒勾選的連外框一起隱藏。旁邊有人坐的座位自己的外框四邊都還在。
+        blank = self.app.print_mode and not (student is not None and student["name"].strip())
+        if blank:
+            seatno_text = ""
+            bg = CELL_BG_ON
+        inner_state = "hidden" if blank else "normal"
+        box_state = "hidden" if blank and not enabled else "normal"
+
+        self.canvas.itemconfigure(items["bg"], fill=bg, state=box_state)
+        self.canvas.itemconfigure(items["topleft"], text=topleft_text, fill=fg)
+        self.canvas.itemconfigure(items["topright"], text=seatno_text, fill=fg)
+        self.canvas.itemconfigure(items["name"], text=name_text, fill=fg)
+        for line_id in items["lines"]:
+            self.canvas.itemconfigure(line_id, state=inner_state)
+
+    def refresh_all(self):
+        self.apply_layout()
+        for i in range(TOTAL):
+            self.refresh_cell(i)
+        self.update_count_label()
+
+    # ---- 存取 ----
+    def seats_to_dict(self):
+        return {
+            "classLabel": self.class_label_text,
+            "seats": [{"enabled": s["enabled"], "assigned": s["assigned"]} for s in self.seats],
+        }
+
+    def seats_from_dict(self, data):
+        if isinstance(data, dict):
+            # 新版格式：{"classLabel": ..., "seats": [64 筆]}
+            if data.get("classLabel"):
+                self.class_label_text = data["classLabel"]
+                self.class_label.configure(text=self.class_label_text)
+            seat_list = data.get("seats", [])
+        else:
+            # 舊版格式：data 直接就是 64 筆座位資料的 list，沒有班級顯示文字。
+            seat_list = data
+
+        if not isinstance(seat_list, list) or len(seat_list) != TOTAL:
+            raise ValueError("座位資料筆數需為 64。")
+        for i, d in enumerate(seat_list):
+            self.seats[i]["enabled"] = bool(d.get("enabled", True))
+            assigned = d.get("assigned")
+            if isinstance(assigned, int):
+                # 舊版格式：assigned 直接存名冊索引，一律代表「自己班級」。
+                assigned = {"g": self.grade_idx, "c": self.class_idx, "idx": assigned}
+            self.seats[i]["assigned"] = assigned
+        self.refresh_all()
+
+    def roster_to_dict(self):
+        return [dict(r) for r in self.roster]
+
+    def roster_from_dict(self, data):
+        if not isinstance(data, list) or len(data) != TOTAL:
+            raise ValueError("名冊資料筆數需為 64。")
+        for i, d in enumerate(data):
+            self.roster[i]["seatNo"] = d.get("seatNo", i + 1)
+            self.roster[i]["name"] = d.get("name", "")
+            self.roster[i]["gender"] = d.get("gender", "")
+            self.roster[i]["stay_home"] = bool(d.get("stay_home", False))
+            self.roster[i]["separate_room"] = bool(d.get("separate_room", False))
+            avoid_with = d.get("avoid_with", [])
+            self.roster[i]["avoid_with"] = [str(x) for x in avoid_with] if isinstance(avoid_with, list) else []
+            # 舊版規則表沒有這個欄位：保留目前(Excel 匯入)的值，不要被清成 False。
+            if "is_international" in d:
+                self.roster[i]["is_international"] = bool(d["is_international"])
+        self.refresh_all()
+
+
+class RulesPopup:
+    """按下「學生名單與規則表」按鈕才會跳出的視窗：姓名 + 個人規則編輯表。"""
+
+    PERSONAL_COLUMNS = ["留在原班", "獨立考場", "不與特定人士同考場"]
+
+    def __init__(self, root, app):
+        self.app = app
+
+        self.win = tk.Toplevel(root)
+        self.win.title("學生名單與規則表")
+        self.win.geometry("920x760")
+        self.win.configure(bg=BG)
+        self.win.protocol("WM_DELETE_WINDOW", self.cancel)
+        self.win.withdraw()
+
+        self._snapshot = None  # 開啟視窗當下的資料快照，取消時用來還原
+
+        self.win.columnconfigure(0, weight=1)
+        self.win.rowconfigure(0, weight=1)
+        self.win.rowconfigure(1, weight=0)
+
+        # ---- 個人規則 / 姓名 ----
+        personal_frame = tk.Frame(self.win, bg=BG, padx=12, pady=10)
+        personal_frame.grid(row=0, column=0, sticky="nsew")
+        personal_frame.columnconfigure(0, weight=1)
+        personal_frame.rowconfigure(2, weight=1)
+
+        top_row = tk.Frame(personal_frame, bg=BG)
+        top_row.grid(row=0, column=0, sticky="ew")
+        tk.Label(top_row, text="個人規則與姓名", bg=BG, font=(FONT_NAME, 12, "bold")).pack(side="left")
+        tk.Label(top_row, text="班級：", bg=BG, font=(FONT_NAME, 9)).pack(side="left", padx=(16, 4))
+
+        self.class_choice = tk.StringVar()
+        self.class_options = [
+            f"{app.grade_labels[g].get()} - {CLASS_CHARS[c]}班"
+            for g in range(GRADE_COUNT) for c in range(CLASS_COUNT)
+        ]
+        self.combo = ttk.Combobox(
+            top_row, textvariable=self.class_choice, values=self.class_options,
+            state="readonly", width=20, font=(FONT_NAME, 9),
+        )
+        self.combo.current(0)
+        self.combo.pack(side="left")
+        self.combo.bind("<<ComboboxSelected>>", lambda _e: self.load_selected_class())
+
+        tk.Button(
+            top_row, text="📤 匯出學生規則表(Excel)", command=self.app.export_personal_rules_excel,
+            bg="#0d9488", fg="white", font=(FONT_NAME, 9), relief="flat", padx=8, pady=4, cursor="hand2",
+        ).pack(side="right")
+
+        self.current_grade = 0
+        self.current_class = 0
+
+        self.header_frame = tk.Frame(personal_frame, bg="#f3f4f6")
+        self.header_frame.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+        self._render_header()
+
+        table_wrap = tk.Frame(personal_frame, bg="white", highlightthickness=1, highlightbackground=BORDER)
+        table_wrap.grid(row=2, column=0, sticky="nsew")
+        table_wrap.columnconfigure(0, weight=1)
+        table_wrap.rowconfigure(0, weight=1)
+
+        canvas = tk.Canvas(table_wrap, bg="white", highlightthickness=0)
+        canvas.grid(row=0, column=0, sticky="nsew")
+        scrollbar = tk.Scrollbar(table_wrap, orient="vertical", command=canvas.yview)
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        canvas.configure(yscrollcommand=scrollbar.set)
+
+        self.body_frame = tk.Frame(canvas, bg="white")
+        body_window = canvas.create_window((0, 0), window=self.body_frame, anchor="nw")
+
+        def on_body_configure(_e):
+            canvas.configure(scrollregion=canvas.bbox("all"))
+
+        def on_canvas_configure(event):
+            canvas.itemconfigure(body_window, width=event.width)
+
+        self.body_frame.bind("<Configure>", on_body_configure)
+        canvas.bind("<Configure>", on_canvas_configure)
+
+        def on_mousewheel(event):
+            canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+        canvas.bind_all("<MouseWheel>", on_mousewheel)
+
+        self.row_widgets = []
+        self._build_rows()
+        self.load_selected_class()
+
+        # ---- 確認／取消 ----
+        bottom_bar = tk.Frame(self.win, bg=BG, padx=12, pady=10)
+        bottom_bar.grid(row=1, column=0, sticky="ew")
+        tk.Label(
+            bottom_bar, text="修改姓名或規則後，記得按「確認」才會真的套用；不想保留這次的修改就按「取消」。",
+            bg=BG, fg="#6b7280", font=(FONT_NAME, 8),
+        ).pack(side="left")
+        tk.Button(
+            bottom_bar, text="✅ 確認", command=self.confirm,
+            bg="#16a34a", fg="white", font=(FONT_NAME, 10, "bold"), relief="flat", padx=16, pady=6, cursor="hand2",
+        ).pack(side="right", padx=(6, 0))
+        tk.Button(
+            bottom_bar, text="✖ 取消", command=self.cancel,
+            bg="#6b7280", fg="white", font=(FONT_NAME, 10), relief="flat", padx=16, pady=6, cursor="hand2",
+        ).pack(side="right")
+
+    # ---- UI 元件 ----
+    def _render_header(self):
+        for w in self.header_frame.winfo_children():
+            w.destroy()
+        self.header_frame.columnconfigure(0, minsize=50)
+        self.header_frame.columnconfigure(1, minsize=120, weight=1)
+        self.header_frame.columnconfigure(2, weight=1)
+        self.header_frame.columnconfigure(3, weight=1)
+        self.header_frame.columnconfigure(4, weight=2, minsize=160)
+
+        tk.Label(self.header_frame, text="座號", bg="#f3f4f6", font=(FONT_NAME, 9, "bold")).grid(
+            row=0, column=0, sticky="nsew", ipady=6)
+        tk.Label(self.header_frame, text="姓名", bg="#f3f4f6", font=(FONT_NAME, 9, "bold")).grid(
+            row=0, column=1, sticky="nsew", ipady=6, padx=(1, 0))
+
+        for idx, label in enumerate(self.PERSONAL_COLUMNS):
+            tk.Label(self.header_frame, text=label, bg="#f3f4f6", font=(FONT_NAME, 9, "bold")).grid(
+                row=0, column=idx + 2, sticky="nsew", ipady=6, padx=(1, 0))
+
+    def _build_rows(self):
+        for w in self.body_frame.winfo_children():
+            w.destroy()
+        self.row_widgets = []
+
+        self.body_frame.columnconfigure(0, minsize=50)
+        self.body_frame.columnconfigure(1, minsize=120, weight=1)
+        self.body_frame.columnconfigure(2, weight=1)
+        self.body_frame.columnconfigure(3, weight=1)
+        self.body_frame.columnconfigure(4, weight=2, minsize=160)
+
+        for i in range(TOTAL):
+            row_bg = "#fafafa" if i % 2 else "white"
+
+            tk.Label(self.body_frame, text=f"{i + 1:02d}", bg=row_bg, fg="#6b7280", font=(FONT_NAME, 9, "bold")).grid(
+                row=i, column=0, sticky="nsew", ipady=3)
+
+            name_var = tk.StringVar()
+            entry = tk.Entry(self.body_frame, textvariable=name_var, font=(FONT_NAME, 9), bd=1, relief="solid")
+            entry.grid(row=i, column=1, sticky="nsew", padx=2, pady=1)
+            name_var.trace_add("write", lambda *_a, i=i: self._on_name_change(i))
+
+            stay_home_var = tk.BooleanVar(value=False)
+            tk.Checkbutton(
+                self.body_frame, variable=stay_home_var, bg=row_bg, activebackground=row_bg,
+                command=lambda i=i: self._on_stay_home_change(i),
+            ).grid(row=i, column=2, sticky="nsew", ipady=1)
+
+            separate_var = tk.BooleanVar(value=False)
+            tk.Checkbutton(
+                self.body_frame, variable=separate_var, bg=row_bg, activebackground=row_bg,
+                command=lambda i=i: self._on_separate_room_change(i),
+            ).grid(row=i, column=3, sticky="nsew", ipady=1)
+
+            avoid_cell = tk.Frame(self.body_frame, bg=row_bg)
+            avoid_cell.grid(row=i, column=4, sticky="nsew")
+            avoid_cell.columnconfigure(1, weight=1)
+
+            avoid_var = tk.BooleanVar(value=False)
+            avoid_cb = tk.Checkbutton(
+                avoid_cell, variable=avoid_var, bg=row_bg, activebackground=row_bg,
+                command=lambda i=i: self._on_avoid_with_toggle(i),
+            )
+            avoid_cb.grid(row=0, column=0, sticky="w")
+            avoid_cb.bind("<Double-Button-1>", lambda _e, i=i: self._edit_avoid_with(i))
+
+            # 右邊的下拉選單只用來「顯示」之前輸入過哪些代號，方便一眼看到目前
+            # 設定的內容，不用每次都重新打開輸入視窗；要修改還是雙擊勾勾或選單。
+            avoid_list_var = tk.StringVar()
+            avoid_combo = ttk.Combobox(
+                avoid_cell, textvariable=avoid_list_var, state="readonly",
+                font=(FONT_NAME, 8), values=[], width=12,
+            )
+            avoid_combo.grid(row=0, column=1, sticky="ew", padx=(4, 2))
+            avoid_combo.bind("<Double-Button-1>", lambda _e, i=i: self._edit_avoid_with(i))
+
+            self.row_widgets.append({
+                "name_var": name_var,
+                "stay_home_var": stay_home_var, "separate_var": separate_var,
+                "avoid_var": avoid_var, "avoid_list_var": avoid_list_var, "avoid_combo": avoid_combo,
+            })
+
+    # ---- 資料同步 ----
+    def load_selected_class(self):
+        idx = self.combo.current()
+        self.current_grade, self.current_class = divmod(idx, CLASS_COUNT)
+        roster = self.app.get_class(self.current_grade, self.current_class).roster
+        for i, row in enumerate(self.row_widgets):
+            row["name_var"].set(roster[i]["name"])
+            row["stay_home_var"].set(roster[i].get("stay_home", False))
+            row["separate_var"].set(roster[i].get("separate_room", False))
+            row["avoid_var"].set(bool(roster[i].get("avoid_with")))
+            self._refresh_avoid_combo(i, roster[i].get("avoid_with", []))
+
+    def _refresh_avoid_combo(self, i, codes):
+        """把右邊下拉選單的內容更新成目前這個學生的「不與特定人士同考場」代號清單。"""
+        row = self.row_widgets[i]
+        row["avoid_combo"].configure(values=codes)
+        row["avoid_list_var"].set(codes[0] if codes else "")
+
+    def _on_name_change(self, i):
+        cls = self.app.get_class(self.current_grade, self.current_class)
+        cls.roster[i]["name"] = self.row_widgets[i]["name_var"].get()
+        # 這個學生可能被其他教室當作混班來源，所以整個年級的座位表都要重畫。
+        self.app.refresh_grade(self.current_grade)
+        room_popup = getattr(self.app, "room_popup", None)
+        if room_popup is not None:
+            room_popup.refresh_feasible_count()
+
+    def _on_stay_home_change(self, i):
+        cls = self.app.get_class(self.current_grade, self.current_class)
+        cls.roster[i]["stay_home"] = self.row_widgets[i]["stay_home_var"].get()
+
+    def _on_separate_room_change(self, i):
+        cls = self.app.get_class(self.current_grade, self.current_class)
+        cls.roster[i]["separate_room"] = self.row_widgets[i]["separate_var"].get()
+        room_popup = getattr(self.app, "room_popup", None)
+        if room_popup is not None:
+            room_popup.refresh_feasible_count()
+
+    def _on_avoid_with_toggle(self, i):
+        row = self.row_widgets[i]
+        cls = self.app.get_class(self.current_grade, self.current_class)
+        if row["avoid_var"].get():
+            # 剛勾選：立刻跳出輸入視窗；如果沒輸入任何有效代號就自動取消勾選。
+            if not self._edit_avoid_with(i):
+                row["avoid_var"].set(False)
+        else:
+            cls.roster[i]["avoid_with"] = []
+            self._refresh_avoid_combo(i, [])
+
+    def _edit_avoid_with(self, i):
+        """跳出視窗輸入(可複數、用逗號或空白分隔)像 70101 這種「年級班級座號」
+        代號，代表這個學生不能跟代號指到的人被分到同一個考場。回傳是否有存到資料。"""
+        cls = self.app.get_class(self.current_grade, self.current_class)
+        current = cls.roster[i].get("avoid_with", [])
+        text = simpledialog.askstring(
+            "不與特定人士同考場",
+            "輸入對方的「年級班級座號」代號(5碼)，可以輸入多個，用逗號或空白分開。\n"
+            "例如 70101 代表七年忠班座號1號；忠孝仁愛信義對應01~06。",
+            initialvalue="、".join(current),
+            parent=self.win,
+        )
+        if text is None:
+            return bool(current)
+        codes = [c for c in re.split(r"[,，\s、]+", text.strip()) if c]
+        valid_codes = [c for c in codes if App._parse_exam_code(c) is not None]
+        invalid_codes = [c for c in codes if c not in valid_codes]
+        if invalid_codes:
+            messagebox.showwarning(
+                "部分代號格式錯誤",
+                f"以下代號格式不對(需為5碼數字，例如70101)，已略過：\n{'、'.join(invalid_codes)}",
+                parent=self.win,
+            )
+        cls.roster[i]["avoid_with"] = valid_codes
+        self.row_widgets[i]["avoid_var"].set(bool(valid_codes))
+        self._refresh_avoid_combo(i, valid_codes)
+        return bool(valid_codes)
+
+    def refresh_class_options(self):
+        self.class_options = [
+            f"{self.app.grade_labels[g].get()} - {CLASS_CHARS[c]}班"
+            for g in range(GRADE_COUNT) for c in range(CLASS_COUNT)
+        ]
+        self.combo.configure(values=self.class_options)
+        self.combo.current(self.current_grade * CLASS_COUNT + self.current_class)
+
+    def show(self):
+        self._snapshot = {
+            (g, c): self.app.get_class(g, c).roster_to_dict()
+            for g in range(GRADE_COUNT) for c in range(CLASS_COUNT)
+        }
+        self.win.deiconify()
+        self.win.lift()
+
+    def confirm(self):
+        # 修改本來就是即時套用(主畫面才能一邊打字一邊預覽)，確認只是關掉視窗、
+        # 不用還原，快照留著也沒用了。
+        self._snapshot = None
+        self.win.withdraw()
+
+    def cancel(self):
+        if self._snapshot is not None:
+            for (g, c), data in self._snapshot.items():
+                self.app.get_class(g, c).roster_from_dict(data)
+            self._snapshot = None
+            self.load_selected_class()
+            for g in range(GRADE_COUNT):
+                self.app.refresh_grade(g)
+            room_popup = getattr(self.app, "room_popup", None)
+            if room_popup is not None:
+                room_popup.refresh_feasible_count()
+        self.win.withdraw()
+
+
+class RoomMixPopup:
+    """按下「教室用規則表」按鈕才會跳出的視窗：設定每間教室骰座位時由哪兩個班級混合組成。"""
+
+    def __init__(self, root, app):
+        self.app = app
+
+        self.win = tk.Toplevel(root)
+        self.win.title("教室用規則表")
+        self.win.geometry("900x600")
+        self.win.configure(bg=BG)
+        self.win.protocol("WM_DELETE_WINDOW", self.cancel)
+        self.win.withdraw()
+
+        self._snapshot = None  # 開啟視窗當下的 room_configs 快照，取消時用來還原
+
+        top_bar = tk.Frame(self.win, bg=BG)
+        top_bar.pack(fill="x", padx=14, pady=(12, 4))
+
+        tk.Label(
+            top_bar,
+            text="設定每間教室骰座位時的學生來源：來源1固定是自己班，只能選來源2(配對班)，一定雙向對應",
+            bg=BG, font=(FONT_NAME, 10, "bold"),
+        ).pack(side="left")
+
+        tk.Button(
+            top_bar, text="🔀 自動選擇對應(全部年級)", command=self.auto_match_all_grades,
+            bg="#dc2626", fg="white", font=(FONT_NAME, 9, "bold"), relief="flat", padx=8, pady=4, cursor="hand2",
+        ).pack(side="right", padx=(6, 0))
+
+        tk.Button(
+            top_bar, text="🔀 自動選擇對應(本年級)", command=self.auto_match_current_grade,
+            bg="#ea580c", fg="white", font=(FONT_NAME, 9), relief="flat", padx=8, pady=4, cursor="hand2",
+        ).pack(side="right")
+
+        info_row = tk.Frame(self.win, bg=BG)
+        info_row.pack(fill="x", padx=14, pady=(0, 6))
+
+        tk.Label(
+            info_row,
+            text="自動選擇對應：把 6 班兩兩配對成 3 對(每班最多配 1 班)，挑座位數跟學生數配得最好的配對。"
+                 "「本年級」只套用到目前這個分頁；要按「開始骰全部教室」前，記得用「全部年級」確保 3 個年級都配對過。",
+            bg=BG, fg="#6b7280", font=(FONT_NAME, 8), anchor="w", justify="left", wraplength=620,
+        ).pack(side="left")
+
+        self.feasible_label = tk.Label(
+            info_row, text="", bg=BG, fg="#16a34a", font=(FONT_NAME, 9, "bold"),
+        )
+        self.feasible_label.pack(side="right")
+
+        self.match_result_label = tk.Label(
+            self.win, text="", bg="#fffbeb", fg="#92400e", font=(FONT_NAME, 9, "bold"),
+            anchor="w", justify="left", wraplength=850, padx=10, pady=6,
+        )
+        self.match_result_label.pack(fill="x", padx=14, pady=(0, 6))
+
+        bottom_bar = tk.Frame(self.win, bg=BG, padx=12, pady=10)
+        bottom_bar.pack(side="bottom", fill="x")
+        tk.Label(
+            bottom_bar, text="修改配對或組成方式後，記得按「確認」才會真的套用；不想保留這次的修改就按「取消」。",
+            bg=BG, fg="#6b7280", font=(FONT_NAME, 8),
+        ).pack(side="left")
+        tk.Button(
+            bottom_bar, text="✅ 確認", command=self.confirm,
+            bg="#16a34a", fg="white", font=(FONT_NAME, 10, "bold"), relief="flat", padx=16, pady=6, cursor="hand2",
+        ).pack(side="right", padx=(6, 0))
+        tk.Button(
+            bottom_bar, text="✖ 取消", command=self.cancel,
+            bg="#6b7280", fg="white", font=(FONT_NAME, 10), relief="flat", padx=16, pady=6, cursor="hand2",
+        ).pack(side="right")
+
+        self.notebook = ttk.Notebook(self.win)
+        self.notebook.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+        self.notebook.bind("<<NotebookTabChanged>>", lambda _e: self._on_tab_changed())
+
+        self.row_widgets = {}
+        self.tabs = []
+        self.last_match = {}  # grade_idx -> (idx, combo, other, shortfall) 最近一次自動選擇對應的結果
+        for g in range(GRADE_COUNT):
+            tab = tk.Frame(self.notebook, bg=BG, padx=10, pady=10)
+            self.notebook.add(tab, text=app.grade_labels[g].get())
+            self.tabs.append(tab)
+            for c in range(CLASS_COUNT):
+                self._build_row(tab, g, c)
+
+        self.refresh_feasible_count()
+        self._update_match_result_label()
+
+    def _build_row(self, parent, g, c):
+        cfg = self.app.room_configs[(g, c)]
+
+        row = tk.Frame(parent, bg="white", highlightthickness=1, highlightbackground=BORDER)
+        row.pack(fill="x", pady=4)
+
+        tk.Label(
+            row, text=f"{CLASS_CHARS[c]} 班教室", bg="white", font=(FONT_NAME, 10, "bold"), width=9, anchor="w",
+        ).pack(side="left", padx=(10, 4), pady=8)
+
+        tk.Label(
+            row, text=f"來源1：{CLASS_CHARS[c]}班(自己，固定)", bg="white", fg="#6b7280", font=(FONT_NAME, 9),
+        ).pack(side="left", padx=(4, 14))
+
+        tk.Label(row, text="配對(來源2)：", bg="white", font=(FONT_NAME, 9)).pack(side="left")
+        partner_var = tk.StringVar()
+        partner_combo = ttk.Combobox(
+            row, textvariable=partner_var, state="readonly", width=10, font=(FONT_NAME, 9),
+            values=[*(CLASS_CHARS[x] for x in range(CLASS_COUNT) if x != c), "(不混班)"],
+        )
+        partner_combo.pack(side="left", padx=(2, 14))
+        partner_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_partner_change(g, c))
+
+        tk.Label(row, text="組成方式：", bg="white", font=(FONT_NAME, 9)).pack(side="left")
+        mode_var = tk.StringVar(value="完全亂數" if cfg["mode"] == "random" else "整行分班")
+        mode_combo = ttk.Combobox(
+            row, textvariable=mode_var, state="disabled", width=10, font=(FONT_NAME, 9),
+            values=["完全亂數", "整行分班"],
+        )
+        mode_combo.pack(side="left", padx=(2, 10))
+        mode_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_mode_change(g, c))
+
+        partner_var.set(CLASS_CHARS[cfg["source_b"]] if cfg["enabled"] and cfg["source_b"] is not None else "(不混班)")
+
+        self.row_widgets[(g, c)] = {
+            "partner_var": partner_var, "partner_combo": partner_combo,
+            "mode_var": mode_var, "mode_combo": mode_combo,
+        }
+        self._set_row_state(g, c, cfg["enabled"])
+
+    def _on_partner_change(self, g, c):
+        w = self.row_widgets[(g, c)]
+        value = w["partner_var"].get()
+        partner = None if value == "(不混班)" else CLASS_CHARS.index(value)
+        self.app.set_room_partner(g, c, partner)
+        # 配對一定是雙向的，而且舊的配對對象會被自動解除，所以可能有好幾列
+        # 同時變化，整批重新整理畫面最保險。
+        self.refresh_all_rows()
+
+    def _on_mode_change(self, g, c):
+        w = self.row_widgets[(g, c)]
+        cfg = self.app.room_configs[(g, c)]
+        cfg["mode"] = "random" if w["mode_var"].get() == "完全亂數" else "column"
+
+    def _set_row_state(self, g, c, enabled):
+        w = self.row_widgets[(g, c)]
+        w["mode_combo"].configure(state="readonly" if enabled else "disabled")
+
+    def refresh_feasible_count(self):
+        g = self.notebook.index(self.notebook.select())
+        feasible, total = self.app.count_feasible_partitions(g)
+        label = f"{self.app.grade_labels[g].get()}目前可行分組：{feasible} / {total} 種(能讓全部學生都坐下)"
+        self.feasible_label.configure(text=label, fg="#16a34a" if feasible > 0 else "#dc2626")
+
+    def _on_tab_changed(self):
+        self.refresh_feasible_count()
+        self._update_match_result_label()
+
+    def _format_match_result(self, g, idx, pairs, shortfall):
+        pairs_str = "、".join(f"{CLASS_CHARS[a]}配{CLASS_CHARS[b]}" for a, b in pairs)
+        status = "座位都坐得下" if shortfall == 0 else f"還缺 {shortfall} 個座位坐不下"
+        return f"{self.app.grade_labels[g].get()} 本次選擇：第 {idx + 1} 號配對(共15號)— {pairs_str}（{status}）"
+
+    def _update_match_result_label(self):
+        g = self.notebook.index(self.notebook.select())
+        result = self.last_match.get(g)
+        if result is None:
+            self.match_result_label.configure(
+                text=f"{self.app.grade_labels[g].get()} 尚未使用過「自動選擇對應」。",
+                fg="#6b7280", bg=BG,
+            )
+            return
+        idx, pairs, shortfall = result
+        self.match_result_label.configure(
+            text=self._format_match_result(g, idx, pairs, shortfall),
+            fg="#92400e" if shortfall == 0 else "#dc2626",
+            bg="#fffbeb" if shortfall == 0 else "#fee2e2",
+        )
+
+    def auto_match_current_grade(self):
+        g = self.notebook.index(self.notebook.select())
+        shortfall, idx, pairs = self.app.auto_match_room_sources(g)
+        self.last_match[g] = (idx, pairs, shortfall)
+        self.refresh_all_rows()
+        self.refresh_feasible_count()
+        self._update_match_result_label()
+        if shortfall:
+            messagebox.showwarning(
+                "分組完成(容量仍然偏緊)",
+                f"已經挑了缺額最小的配對方式(第 {idx + 1} 號)，但{self.app.grade_labels[g].get()}目前教室勾選的座位"
+                f"總數還是比學生總數少 {shortfall} 個，可能是座位勾選得太少，或是座位表還沒載入。"
+                "建議檢查座位表的勾選狀況，或在骰座位前增加可用座位。",
+                parent=self.win,
+            )
+
+    def auto_match_all_grades(self):
+        """「自動選擇對應(本年級)」只會套用到目前打開的那個分頁，很容易漏掉其他
+        年級——用這顆按鈕一次把 3 個年級都重新配對，跟「開始骰全部教室」的範圍一致。"""
+        results = []
+        for g in range(GRADE_COUNT):
+            shortfall, idx, pairs = self.app.auto_match_room_sources(g)
+            self.last_match[g] = (idx, pairs, shortfall)
+            results.append((g, idx, shortfall))
+        self.refresh_all_rows()
+        self.refresh_feasible_count()
+        self._update_match_result_label()
+
+        tight = [(g, idx, s) for g, idx, s in results if s]
+        if tight:
+            lines = [f"{self.app.grade_labels[g].get()}(第 {idx + 1} 號)：還少 {s} 個座位" for g, idx, s in tight]
+            messagebox.showwarning(
+                "分組完成(部分年級容量仍然偏緊)",
+                "已經幫每個年級都挑了缺額最小的配對方式，但以下年級座位還是不夠：\n" + "\n".join(lines) +
+                "\n建議檢查座位表的勾選狀況，或在骰座位前增加可用座位。",
+                parent=self.win,
+            )
+
+    def refresh_grade_tabs(self):
+        for g in range(GRADE_COUNT):
+            self.notebook.tab(g, text=self.app.grade_labels[g].get())
+
+    def refresh_all_rows(self):
+        for (g, c), w in self.row_widgets.items():
+            cfg = self.app.room_configs[(g, c)]
+            w["partner_var"].set(
+                CLASS_CHARS[cfg["source_b"]] if cfg["enabled"] and cfg["source_b"] is not None else "(不混班)"
+            )
+            w["mode_var"].set("完全亂數" if cfg["mode"] == "random" else "整行分班")
+            self._set_row_state(g, c, cfg["enabled"])
+
+    def show(self):
+        self._snapshot = {k: dict(v) for k, v in self.app.room_configs.items()}
+        self.refresh_feasible_count()
+        self.win.deiconify()
+        self.win.lift()
+
+    def confirm(self):
+        self._snapshot = None
+        self.win.withdraw()
+
+    def cancel(self):
+        if self._snapshot is not None:
+            for key, data in self._snapshot.items():
+                self.app.room_configs[key] = dict(data)
+            self._snapshot = None
+            self.refresh_all_rows()
+            self.refresh_feasible_count()
+            for g in range(GRADE_COUNT):
+                self.app.refresh_grade(g)
+        self.win.withdraw()
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        root.title("教室座位隨機安排產生器")
+        root.geometry("1980x1200")
+        root.minsize(1600, 860)
+        root.configure(bg=BG)
+
+        root.columnconfigure(0, weight=1)
+        root.rowconfigure(0, weight=0)
+        root.rowconfigure(1, weight=1)
+
+        self.grade_labels = [tk.StringVar(value=lbl) for lbl in DEFAULT_GRADE_LABELS]
+        self.classes = [[None] * CLASS_COUNT for _ in range(GRADE_COUNT)]
+        # 每間教室(年級,班級)的混班設定：來源1固定是自己班(source_a==c，不給改)，
+        # 來源2(source_b)是配對的另一班，一定雙向對應；enabled 代表有沒有配對。
+        # 預設每班都還沒配對(只坐自己班)，要配對請用「自動選擇對應」或手動選來源2。
+        self.room_configs = {
+            (g, c): {"enabled": False, "source_a": c, "source_b": None, "mode": "column"}
+            for g in range(GRADE_COUNT) for c in range(CLASS_COUNT)
+        }
+
+        self.print_mode = False  # 匯出 Word 截圖時暫時打開，空座位畫成全白
+
+        self._build_topbar()
+        self._build_notebook()
+
+        self.rules_popup = RulesPopup(root, self)
+        self.room_popup = RoomMixPopup(root, self)
+
+    def get_class(self, grade_idx, class_idx):
+        return self.classes[grade_idx][class_idx]
+
+    def refresh_grade(self, grade_idx):
+        for block in self.classes[grade_idx]:
+            block.refresh_all()
+
+    def refresh_all_grades(self):
+        for g in range(GRADE_COUNT):
+            self.refresh_grade(g)
+
+    def student_of(self, assigned):
+        if assigned is None:
+            return None
+        return self.classes[assigned["g"]][assigned["c"]].roster[assigned["idx"]]
+
+    def _find_seat_of(self, key):
+        """找出 key=(年級, 班級, 名冊索引) 這個學生目前坐在哪間教室的哪個座位。"""
+        for row in self.classes:
+            for block in row:
+                for pos, seat in enumerate(block.seats):
+                    a = seat["assigned"]
+                    if a is not None and (a["g"], a["c"], a["idx"]) == key:
+                        return block, pos
+        return None
+
+    def open_seat_dialog(self, block, pos, x_root, y_root):
+        """右鍵座位，無視所有規則直接調整：
+        有人的座位 → 輸入另一個人的 5 碼代號，兩人交換座位；
+        空位 → 輸入要移過來的人的 5 碼代號，他移到這個空位，原本的座位留空。"""
+        a = block.seats[pos]["assigned"]
+        student = self.student_of(a)
+        occupied = student is not None and student["name"].strip() != ""
+
+        win = tk.Toplevel(self.root)
+        win.transient(self.root)
+        win.resizable(False, False)
+        win.geometry(f"+{x_root}+{y_root}")
+
+        if occupied:
+            my_code = f"{GRADE_NUMBERS[a['g']]}{a['c'] + 1:02d}{student['seatNo']:02d}"
+            win.title("強制換位置")
+            header = f"目前座位：{CLASS_CHARS[a['c']]}{student['seatNo']:02d} {student['name']}（{my_code}）"
+            prompt = "輸入要跟他交換位置的人的 5 碼代號(年級+班級+座號，例如 70101)，\n會無視所有規則直接交換："
+        else:
+            win.title("移動到空位")
+            header = f"目前座位：{self.grade_labels[block.grade_idx].get()}{block.class_char}班教室的空位"
+            prompt = ("輸入要移到這個空位的人的 5 碼代號(年級+班級+座號，例如 70101)，\n"
+                      "會無視所有規則直接移動，他原本的座位會空出來：")
+
+        tk.Label(win, text=header, font=(FONT_NAME, 10, "bold")).pack(padx=16, pady=(14, 6), anchor="w")
+        tk.Label(win, text=prompt, font=(FONT_NAME, 9), justify="left").pack(padx=16, anchor="w")
+        code_var = tk.StringVar()
+        entry = tk.Entry(win, textvariable=code_var, font=(FONT_NAME, 12), width=10)
+        entry.pack(padx=16, pady=8, anchor="w")
+
+        def confirm(_event=None):
+            code = code_var.get().strip()
+            key = self._parse_exam_code(code)
+            if key is None:
+                messagebox.showerror(
+                    "代號格式錯誤", "請輸入 5 碼數字：年級(1碼)+班級(2碼)+座號(2碼)，例如 70101。", parent=win,
+                )
+                return
+            target = self.classes[key[0]][key[1]].roster[key[2]]
+            if not target["name"].strip():
+                messagebox.showerror("找不到這個人", f"{code} 沒有對應到有姓名的學生。", parent=win)
+                return
+            found = self._find_seat_of(key)
+            if found is None:
+                messagebox.showerror(
+                    "這個人沒有座位",
+                    f"{target['name']}（{code}）目前沒有坐在任何教室的座位上(可能是獨立考場或還沒骰)，無法移動。",
+                    parent=win,
+                )
+                return
+            other_block, other_pos = found
+            if other_block is not block or other_pos != pos:
+                if occupied:
+                    block.seats[pos]["assigned"], other_block.seats[other_pos]["assigned"] = (
+                        other_block.seats[other_pos]["assigned"], block.seats[pos]["assigned"],
+                    )
+                else:
+                    block.seats[pos]["assigned"] = other_block.seats[other_pos]["assigned"]
+                    other_block.seats[other_pos]["assigned"] = None
+                for b, p in ((block, pos), (other_block, other_pos)):
+                    b.refresh_cell(p)
+                    b.update_count_label()
+            win.destroy()
+
+        buttons = tk.Frame(win)
+        buttons.pack(padx=16, pady=(4, 14), anchor="e")
+        tk.Button(buttons, text="確定", width=8, command=confirm).pack(side="left", padx=(0, 6))
+        tk.Button(buttons, text="取消", width=8, command=win.destroy).pack(side="left")
+
+        entry.bind("<Return>", confirm)
+        win.bind("<Escape>", lambda _e: win.destroy())
+        entry.focus_set()
+        win.grab_set()
+
+    def set_room_partner(self, g, c, partner):
+        """把 c 班教室的配對對象設成 partner(整數班級索引)，或 partner=None 解除配對。
+
+        一定是雙向的：c 配 partner，partner 也會自動配回 c。如果 c 或 partner
+        原本已經配對別人，原本的對象會自動被解除配對(變回只坐自己班)，這樣
+        才能保持「每班最多配一間教室」的規則，不會發生三角、多對一的情況。
+        """
+        def unpair(x):
+            cfg_x = self.room_configs[(g, x)]
+            self.room_configs[(g, x)] = {
+                "enabled": False, "source_a": x, "source_b": None, "mode": cfg_x["mode"],
+            }
+
+        cfg_c = self.room_configs[(g, c)]
+        old_partner = cfg_c["source_b"] if cfg_c["enabled"] else None
+        if old_partner is not None and old_partner != partner:
+            unpair(old_partner)
+
+        if partner is None:
+            unpair(c)
+            return
+
+        cfg_p = self.room_configs[(g, partner)]
+        old_partner_of_partner = cfg_p["source_b"] if cfg_p["enabled"] else None
+        if old_partner_of_partner is not None and old_partner_of_partner != c:
+            unpair(old_partner_of_partner)
+
+        mode = self.room_configs[(g, c)]["mode"]
+        self.room_configs[(g, c)] = {"enabled": True, "source_a": c, "source_b": partner, "mode": mode}
+        self.room_configs[(g, partner)] = {
+            "enabled": True, "source_a": partner, "source_b": c, "mode": self.room_configs[(g, partner)]["mode"],
+        }
+
+    def _enumerate_grade_pairings(self, g):
+        """列出把這個年級 6 班兩兩配對成 3 對的所有可能(固定編號 1~15 號，
+        對照 PAIRING_CATALOG)，每一種都附上「缺額」：每一對兩班的學生
+        總數比兩間教室的座位總數多出多少，三對加起來(0 代表絕對坐得下)。"""
+        classes = self.classes[g]
+        capacity = {c: sum(1 for s in classes[c].seats if s["enabled"]) for c in range(CLASS_COUNT)}
+        size = {c: len(classes[c].rollable_indices()) for c in range(CLASS_COUNT)}
+
+        results = []
+        for idx, pairs in enumerate(PAIRING_CATALOG):
+            shortfall = 0
+            for a, b in pairs:
+                shortfall += max(0, size[a] + size[b] - capacity[a] - capacity[b])
+            results.append((idx, pairs, shortfall))
+        return results
+
+    def count_feasible_partitions(self, g):
+        """以目前的學生名單(姓名已填)跟教室座位(已勾選)，算出 15 種配對方式
+        裡有幾種「三對都坐得下」，給 UI 即時顯示用。"""
+        pairings = self._enumerate_grade_pairings(g)
+        feasible = sum(1 for _idx, _pairs, shortfall in pairings if shortfall == 0)
+        return feasible, len(pairings)
+
+    def auto_match_room_sources(self, g):
+        """把這個年級的 6 班兩兩配對(每班來源1固定是自己，來源2是配對對象)，
+        挑「教室實際勾選座位數」跟「班級實際學生數」配得最好的配對方式。
+
+        每個教室的可用座位數不一定一樣多(載入座位表之後，有些座位會被取消
+        勾選)，每班學生人數也不一定一樣。這裡把 6 班兩兩配對成 3 對的所有
+        組合都算一遍(總共只有 15 種)，看哪一種配對方式「每對兩間教室的座位
+        總數」最不會輸給「這兩班的學生總數」，挑缺額最小的那一種。
+
+        回傳 (缺額, 選中的第幾號配對, 該配對的 3 對班級)，方便 UI 顯示。
+        """
+        pairings = self._enumerate_grade_pairings(g)
+        random.shuffle(pairings)  # 缺額相同時隨機挑一種，每次按結果才會不一樣
+        best = None
+        for idx, pairs, shortfall in pairings:
+            if best is None or shortfall < best[2]:
+                best = (idx, pairs, shortfall)
+        idx, pairs, shortfall = best
+
+        for a, b in pairs:
+            self.room_configs[(g, a)] = {"enabled": True, "source_a": a, "source_b": b, "mode": "column"}
+            self.room_configs[(g, b)] = {"enabled": True, "source_a": b, "source_b": a, "mode": "column"}
+
+        return shortfall, idx, pairs
+
+    # ---------------- 頂部工具列 ----------------
+    def _build_topbar(self):
+        bar = tk.Frame(self.root, bg=PRIMARY_DARK)
+        bar.grid(row=0, column=0, sticky="ew")
+
+        # 整條工具列只有一個「兩顆按鈕高」的橫帶：左邊是各功能按鈕群組(都排成
+        # 兩列的小方塊)，右邊是骰座位設定(上下兩行)跟大顆骰座位按鈕。右邊先
+        # pack，視窗變窄時才不會被左邊的按鈕擠掉。
+        band = tk.Frame(bar, bg=PRIMARY_DARK)
+        band.pack(side="top", fill="x", padx=8, pady=8)
+
+        # 骰座位是整個流程的最終動作，放在最右邊、做成大顆紅色按鈕，跟其他
+        # 設定用的按鈕分開，一眼就找得到。
+        tk.Button(
+            band, text="🎲 開始骰\n全部教室", command=self.roll_all_clicked,
+            bg="#dc2626", fg="white", font=(FONT_NAME, 13, "bold"),
+            activebackground="#ef4444", relief="flat", padx=18, cursor="hand2",
+        ).pack(side="right", fill="y")
+
+        settings_box = tk.Frame(band, bg=PRIMARY_DARK)
+        settings_box.pack(side="right", padx=(0, 10))
+
+        # 骰座位範圍勾選：預設全部勾選(跟以前「骰全部教室」行為一樣)，取消
+        # 勾選某個年級，骰座位、匯出 Word 都只會處理有勾選的年級。
+        grade_select_box = tk.Frame(settings_box, bg=PRIMARY_DARK)
+        grade_select_box.pack(side="top", anchor="w", pady=(0, 4))
+        tk.Label(
+            grade_select_box, text="骰座位範圍：", bg=PRIMARY_DARK, fg="white", font=(FONT_NAME, 9),
+        ).pack(side="left")
+        self.grade_roll_vars = [tk.BooleanVar(value=True) for _ in range(GRADE_COUNT)]
+        self.grade_roll_checks = []
+        for g in range(GRADE_COUNT):
+            cb = tk.Checkbutton(
+                grade_select_box, text=self.grade_labels[g].get(), variable=self.grade_roll_vars[g],
+                bg=PRIMARY_DARK, fg="white", selectcolor="#1d4ed8", activebackground=PRIMARY_DARK,
+                activeforeground="white", font=(FONT_NAME, 9),
+            )
+            cb.pack(side="left", padx=4)
+            self.grade_roll_checks.append(cb)
+
+        # 國際組分法：校內考要幫國際組學生在原班級教室留最後面的位置，廠商考
+        # 的國際組學生不排進考場。
+        intl_mode_box = tk.Frame(settings_box, bg=PRIMARY_DARK)
+        intl_mode_box.pack(side="top", anchor="w")
+        tk.Label(
+            intl_mode_box, text="國際組分法：", bg=PRIMARY_DARK, fg="white", font=(FONT_NAME, 9),
+        ).pack(side="left")
+        self.intl_mode_var = tk.StringVar(value=INTL_MODE_SCHOOL)
+        intl_mode_combo = ttk.Combobox(
+            intl_mode_box, textvariable=self.intl_mode_var, values=INTL_MODE_OPTIONS,
+            state="readonly", width=16, font=(FONT_NAME, 9),
+        )
+        intl_mode_combo.pack(side="left")
+        # 切換國際組分法會改變各班要排進考場的人數，教室用規則表的可行分組數要跟著更新。
+        intl_mode_combo.bind(
+            "<<ComboboxSelected>>",
+            lambda _e: getattr(self, "room_popup", None) and self.room_popup.refresh_feasible_count(),
+        )
+        self.highlight_intl_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            intl_mode_box, text="標示國際組座位", variable=self.highlight_intl_var,
+            command=self.refresh_all_grades,
+            bg=PRIMARY_DARK, fg="white", selectcolor="#1d4ed8", activebackground=PRIMARY_DARK,
+            activeforeground="white", font=(FONT_NAME, 9),
+        ).pack(side="left", padx=(8, 0))
+
+        def mk_btn(parent, text, cmd, bg):
+            return tk.Button(
+                parent, text=text, command=cmd, font=(FONT_NAME, 9),
+                bg=bg, fg="white", activebackground="#4f6fe0",
+                relief="flat", padx=5, pady=6, cursor="hand2",
+            )
+
+        def mk_grid_group(buttons, cols=2):
+            """buttons: [(text, cmd, bg), ...]，排成兩列的小區塊(由左而右、上而下)，
+            群組之間用一條直線隔開；格子不足時剩下的就空著。"""
+            group = tk.Frame(band, bg=PRIMARY_DARK)
+            group.pack(side="left", padx=(0, 6))
+            for idx, (text, cmd, bg) in enumerate(buttons):
+                r, c = divmod(idx, cols)
+                mk_btn(group, text, cmd, bg).grid(row=r, column=c, padx=2, pady=2, sticky="ew")
+            tk.Frame(band, bg="#5b73d1", width=1).pack(side="left", fill="y", padx=(0, 6), pady=4)
+
+        mk_grid_group([
+            ("📂 載入座位表", self.load_seat_table, "#3b5fd9"),
+            ("💾 存出座位表", self.save_seat_table, "#3b5fd9"),
+        ], cols=1)
+        mk_grid_group([
+            ("📊 載入學生名單(Excel)", self.load_student_list_excel, "#0d9488"),
+            ("📋 學生名單＆規則表", self.open_rules_popup, "#16a34a"),
+            ("📂 載入學生個人規則表", self.load_rule_table, "#3b5fd9"),
+            ("💾 存出學生個人規則表", self.save_rule_table, "#3b5fd9"),
+        ])
+        mk_grid_group([
+            ("🏫 教室用規則表", self.open_room_popup, "#9333ea"),
+            ("📂 載入教室規則表", self.load_room_config_table, "#7c3aed"),
+            ("💾 存出教室規則表", self.save_room_config_table, "#7c3aed"),
+        ])
+        mk_grid_group([
+            ("📤 匯出骰完教室名單(Excel)", self.export_roll_result_excel, "#0d9488"),
+            ("📥 載回骰完教室名單", self.load_roll_result_folder, "#0d9488"),
+            ("📝 匯出座位表(表格版)", self.export_word_table_report, "#475569"),
+            ("📸 座位表截圖(PNG)", self.export_seat_table_screenshot, "#475569"),
+            ("📄 匯出座位表(Word)", self.export_roll_word_report, "#475569"),
+        ], cols=3)
+
+    def open_rules_popup(self):
+        self.rules_popup.refresh_class_options()
+        self.rules_popup.show()
+
+    def open_room_popup(self):
+        self.room_popup.refresh_grade_tabs()
+        self.room_popup.show()
+
+    # ---------------- 分頁(年級) + 座位表 ----------------
+    def _build_notebook(self):
+        self.notebook = ttk.Notebook(self.root)
+        self.notebook.grid(row=1, column=0, sticky="nsew")
+        self.notebook.bind("<Double-Button-1>", self._rename_grade_tab)
+
+        self.tab_frames = []
+        for g in range(GRADE_COUNT):
+            tab = tk.Frame(self.notebook, bg=BG, padx=8, pady=8)
+            self.notebook.add(tab, text=self.grade_labels[g].get())
+            self.tab_frames.append(tab)
+
+            for col in range(3):
+                tab.columnconfigure(col, weight=1)
+            for row in range(2):
+                tab.rowconfigure(row, weight=1)
+
+            for class_idx in range(CLASS_COUNT):
+                r, c = divmod(class_idx, 3)
+                block = ClassBlock(tab, self, g, class_idx)
+                block.frame.grid(row=r, column=c, sticky="n", padx=6, pady=6)
+                self.classes[g][class_idx] = block
+
+    def _rename_grade_tab(self, event):
+        try:
+            idx = self.notebook.index(f"@{event.x},{event.y}")
+        except tk.TclError:
+            return
+        new_label = simpledialog.askstring("修改年級名稱", "年級名稱：", initialvalue=self.grade_labels[idx].get())
+        if new_label and new_label.strip():
+            self.grade_labels[idx].set(new_label.strip())
+            self.notebook.tab(idx, text=new_label.strip())
+            self.rules_popup.refresh_class_options()
+            self.room_popup.refresh_grade_tabs()
+            self.grade_roll_checks[idx].configure(text=new_label.strip())
+            for block in self.classes[idx]:
+                block._update_podium_label()
+
+    # ---------------- 檔案存取 ----------------
+    # ---- 座位表／學生個人規則表／教室規則表：共用的「打包」「套用」邏輯 ----
+    # 存出入口(save_xxx)跟備份(匯出骰完教室名單時自動存一份)共用 _build_xxx_data；
+    # 載入入口(load_xxx)跟還原(載回骰完教室名單時自動還原)共用 _apply_xxx_data。
+
+    def _build_seat_table_data(self):
+        return {
+            "rows": ROWS, "cols": COLS,
+            "grades": [
+                {"classes": [self.classes[g][c].seats_to_dict() for c in range(CLASS_COUNT)]}
+                for g in range(GRADE_COUNT)
+            ],
+        }
+
+    def _apply_seat_table_data(self, data):
+        grades = data.get("grades", [])
+        if len(grades) != GRADE_COUNT:
+            raise ValueError("座位表格式不正確（年級數量需為 3）。")
+        for g, grade_data in enumerate(grades):
+            classes = grade_data.get("classes", [])
+            if len(classes) != CLASS_COUNT:
+                raise ValueError("座位表格式不正確（每個年級班級數量需為 6）。")
+            for c, seat_list in enumerate(classes):
+                self.classes[g][c].seats_from_dict(seat_list)
+        self.room_popup.refresh_feasible_count()
+
+    def _build_rule_table_data(self):
+        return {
+            "gradeLabels": [v.get() for v in self.grade_labels],
+            "grades": [
+                {"classes": [self.classes[g][c].roster_to_dict() for c in range(CLASS_COUNT)]}
+                for g in range(GRADE_COUNT)
+            ],
+            "roomConfigs": [
+                {"grade": g, "class": c, **self.room_configs[(g, c)]}
+                for g in range(GRADE_COUNT) for c in range(CLASS_COUNT)
+            ],
+        }
+
+    def _apply_rule_table_data(self, data):
+        labels = data.get("gradeLabels")
+        if isinstance(labels, list) and len(labels) == GRADE_COUNT:
+            for i, lbl in enumerate(labels):
+                self.grade_labels[i].set(lbl)
+                self.notebook.tab(i, text=lbl)
+                self.grade_roll_checks[i].configure(text=lbl)
+                for block in self.classes[i]:
+                    block._update_podium_label()
+
+        grades = data.get("grades", [])
+        if len(grades) == GRADE_COUNT:
+            for g, grade_data in enumerate(grades):
+                classes = grade_data.get("classes", [])
+                if len(classes) == CLASS_COUNT:
+                    for c, roster_list in enumerate(classes):
+                        self.classes[g][c].roster_from_dict(roster_list)
+
+        room_configs = data.get("roomConfigs", [])
+        self._apply_room_configs_list(room_configs)
+
+        self.rules_popup.refresh_class_options()
+        self.rules_popup.load_selected_class()
+        for g in range(GRADE_COUNT):
+            self.refresh_grade(g)
+
+    def _build_room_config_data(self):
+        return {
+            "roomConfigs": [
+                {"grade": g, "class": c, **self.room_configs[(g, c)]}
+                for g in range(GRADE_COUNT) for c in range(CLASS_COUNT)
+            ],
+        }
+
+    def _apply_room_configs_list(self, room_configs):
+        for entry in room_configs:
+            g, c = entry.get("grade"), entry.get("class")
+            if (g, c) in self.room_configs:
+                self.room_configs[(g, c)] = {
+                    "enabled": bool(entry.get("enabled", False)),
+                    "source_a": entry.get("source_a"),
+                    "source_b": entry.get("source_b"),
+                    "mode": entry.get("mode", "random"),
+                }
+        self.room_popup.refresh_all_rows()
+        self.room_popup.refresh_feasible_count()
+
+    def _apply_room_config_data(self, data):
+        room_configs = data.get("roomConfigs", [])
+        if not room_configs:
+            raise ValueError("這個檔案裡沒有找到 roomConfigs 資料，格式不正確。")
+        self._apply_room_configs_list(room_configs)
+
+    def save_seat_table(self):
+        path = filedialog.asksaveasfilename(
+            title="存出座位表", defaultextension=".json",
+            initialfile="座位表.json", filetypes=[("JSON 檔案", "*.json")],
+        )
+        if not path:
+            return
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(self._build_seat_table_data(), f, ensure_ascii=False, indent=2)
+        messagebox.showinfo("完成", f"座位表已存出：\n{path}")
+
+    def load_seat_table(self):
+        path = filedialog.askopenfilename(title="載入座位表", filetypes=[("JSON 檔案", "*.json")])
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            self._apply_seat_table_data(data)
+            messagebox.showinfo("完成", f"座位表已載入：\n{path}")
+        except Exception as e:
+            messagebox.showerror("載入失敗", str(e))
+
+    def save_rule_table(self):
+        path = filedialog.asksaveasfilename(
+            title="存出學生個人規則表", defaultextension=".json",
+            initialfile="學生個人規則表.json", filetypes=[("JSON 檔案", "*.json")],
+        )
+        if not path:
+            return
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(self._build_rule_table_data(), f, ensure_ascii=False, indent=2)
+        messagebox.showinfo("完成", f"學生個人規則表已存出：\n{path}")
+
+    def load_rule_table(self):
+        path = filedialog.askopenfilename(title="載入學生個人規則表", filetypes=[("JSON 檔案", "*.json")])
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            self._apply_rule_table_data(data)
+            messagebox.showinfo("完成", f"學生個人規則表已載入：\n{path}")
+        except Exception as e:
+            messagebox.showerror("載入失敗", str(e))
+
+    def load_student_list_excel(self):
+        if openpyxl is None:
+            messagebox.showerror(
+                "缺少套件",
+                "讀取 Excel 需要 openpyxl 套件，請先執行：pip install openpyxl",
+            )
+            return
+
+        path = filedialog.askopenfilename(
+            title="載入學生名單 Excel", filetypes=[("Excel 檔案", "*.xlsx")],
+        )
+        if not path:
+            return
+
+        try:
+            wb = openpyxl.load_workbook(path, data_only=True)
+
+            grade_sheet_names = [f"G{n}" for n in GRADE_NUMBERS]
+            if any(name in wb.sheetnames for name in grade_sheet_names):
+                imported, skipped, touched_grades = self._import_student_list_by_grade_sheets(
+                    wb, grade_sheet_names
+                )
+            elif "學生名單" in wb.sheetnames:
+                imported, skipped, touched_grades = self._import_student_list_legacy_sheet(wb)
+            else:
+                raise ValueError(
+                    "這個 Excel 檔案裡找不到「G7/G8/G9」或「學生名單」分頁，格式跟範例檔不一樣。"
+                )
+
+            for g in touched_grades:
+                self.refresh_grade(g)
+            self.rules_popup.load_selected_class()
+            self.room_popup.refresh_feasible_count()
+
+            msg = f"已匯入 {imported} 位學生姓名。"
+            if skipped:
+                msg += f"\n有 {skipped} 筆資料因為年級/班級/座號對不上(需為{CLASS_COUNT}班、座號1~{TOTAL})而被跳過。"
+            messagebox.showinfo("匯入完成", msg)
+        except Exception as e:
+            messagebox.showerror("載入失敗", str(e))
+
+    def _import_student_list_by_grade_sheets(self, wb, grade_sheet_names):
+        """新格式(如「115-1國中各分組名單」)：每個年級各自一個分頁，分頁名稱
+        固定是 G7/G8/G9(對應 GRADE_NUMBERS)，七年級的學生從 G7 分頁找，八年級
+        從 G8 找，以此類推。每個分頁用表頭文字(年級/班級/座號/姓名/性別/國際)
+        動態找欄位位置，不假設固定欄數——不同年級分頁的欄位順序可能不一樣
+        (例如「國際」欄位在 G7/G8 跟 G9 的位置就不同)。「班級」欄位是數字
+        (1~6)，對應忠孝仁愛信義。「國際」欄位只要內容包含「國際」兩個字，
+        就記成這位學生是國際組學生(is_international)，校內考模式骰座位時
+        會用到。"""
+        imported, skipped = 0, 0
+        touched_grades = set()
+        for g, sheet_name in zip(range(GRADE_COUNT), grade_sheet_names):
+            if sheet_name not in wb.sheetnames:
+                continue
+            ws = wb[sheet_name]
+            header = next(ws.iter_rows(min_row=1, max_row=1, values_only=True))
+            col_idx = {v: i for i, v in enumerate(header) if v is not None}
+            missing = [k for k in ("年級", "班級", "座號", "姓名") if k not in col_idx]
+            if missing:
+                raise ValueError(f"「{sheet_name}」分頁缺少欄位：{'、'.join(missing)}，格式跟範例檔不一樣。")
+
+            def col(row, name):
+                i = col_idx.get(name)
+                return row[i] if i is not None and i < len(row) else None
+
+            for row in ws.iter_rows(min_row=2, max_row=ws.max_row, values_only=True):
+                name = col(row, "姓名")
+                if not name or not str(name).strip():
+                    continue
+                cls_num = col(row, "班級")
+                seat = col(row, "座號")
+                gender = col(row, "性別")
+                intl = col(row, "國際")
+                try:
+                    c = int(cls_num) - 1
+                except (TypeError, ValueError):
+                    c = None
+                try:
+                    seat_no = int(seat)
+                except (TypeError, ValueError):
+                    seat_no = None
+
+                if c is None or not (0 <= c < CLASS_COUNT) or seat_no is None or not (1 <= seat_no <= TOTAL):
+                    skipped += 1
+                    continue
+
+                roster_entry = self.classes[g][c].roster[seat_no - 1]
+                roster_entry["name"] = str(name).strip()
+                roster_entry["gender"] = str(gender).strip() if gender is not None else ""
+                roster_entry["is_international"] = bool(intl and "國際" in str(intl))
+                imported += 1
+                touched_grades.add(g)
+
+        return imported, skipped, touched_grades
+
+    def _import_student_list_legacy_sheet(self, wb):
+        """舊格式：單一「學生名單」分頁，一列表頭裡並排好幾個年級的區塊，每個
+        區塊都是「年級,班級,座號,姓名」四欄一組，用表頭文字 "年級" 自動找出
+        每個區塊的起始欄，不假設固定欄數。性別欄位在每個區塊裡的位置也用
+        表頭文字 "性別" 動態找，找不到就當作沒有性別資料。這個格式沒有「國際」
+        欄位，不會動到 is_international。"""
+        ws = wb["學生名單"]
+
+        header = next(ws.iter_rows(min_row=1, max_row=1, values_only=True))
+        block_starts = [i for i, v in enumerate(header) if v == "年級"]
+        if not block_starts:
+            raise ValueError("「學生名單」分頁的表頭找不到「年級」欄位，格式跟範例檔不一樣。")
+
+        next_start = block_starts[1:] + [len(header)]
+        gender_offsets = {}
+        for start, end in zip(block_starts, next_start):
+            gender_offsets[start] = next(
+                (i for i in range(start, min(end, len(header))) if header[i] == "性別"), None
+            )
+
+        raw_rows = []
+        grade_values = set()
+        for row in ws.iter_rows(min_row=2, max_row=ws.max_row, values_only=True):
+            for start in block_starts:
+                if start + 3 >= len(row):
+                    continue
+                grade, cls, seat, name = row[start], row[start + 1], row[start + 2], row[start + 3]
+                if grade is None and cls is None and seat is None and name is None:
+                    continue
+                gender_col = gender_offsets.get(start)
+                gender = row[gender_col] if gender_col is not None and gender_col < len(row) else None
+                raw_rows.append((grade, cls, seat, name, gender))
+                if grade is not None:
+                    grade_values.add(grade)
+
+        grade_order = sorted(grade_values, key=lambda v: (str(type(v)), v))[:GRADE_COUNT]
+        grade_map = {v: i for i, v in enumerate(grade_order)}
+
+        imported, skipped = 0, 0
+        touched_grades = set()
+        for grade, cls, seat, name, gender in raw_rows:
+            if not name or not str(name).strip():
+                continue
+            g = grade_map.get(grade)
+            c = CLASS_CHARS.index(cls) if cls in CLASS_CHARS else None
+            try:
+                seat_no = int(seat)
+            except (TypeError, ValueError):
+                seat_no = None
+
+            if g is None or c is None or seat_no is None or not (1 <= seat_no <= TOTAL):
+                skipped += 1
+                continue
+
+            roster_entry = self.classes[g][c].roster[seat_no - 1]
+            roster_entry["name"] = str(name).strip()
+            roster_entry["gender"] = str(gender).strip() if gender is not None else ""
+            imported += 1
+            touched_grades.add(g)
+
+        return imported, skipped, touched_grades
+
+    def export_seat_table_screenshot(self):
+        """把下方座位表(目前分頁顯示的 6 個教室)存成 PNG 截圖。
+
+        Tkinter 本身沒有「用更高解析度重畫」這種功能，這裡是先把畫面實際的
+        螢幕畫素截下來，再用高品質的方式放大兩倍存檔，所以嚴格來說不是真的
+        多出細節，是放大後比較不會糊的截圖；如果視窗被其他視窗擋住，截到的
+        會是擋住的東西，所以截圖前會先把視窗拉到最前面。
+        """
+        if ImageGrab is None or Image is None:
+            messagebox.showerror(
+                "缺少套件",
+                "截圖功能需要 Pillow 套件，請先執行：pip install Pillow",
+            )
+            return
+
+        path = filedialog.asksaveasfilename(
+            title="儲存座位表截圖", defaultextension=".png",
+            initialfile="座位表截圖.png", filetypes=[("PNG 圖片", "*.png")],
+        )
+        if not path:
+            return
+
+        try:
+            self.root.lift()
+            self.root.focus_force()
+            self.root.update()
+
+            x0 = self.notebook.winfo_rootx()
+            y0 = self.notebook.winfo_rooty()
+            w = self.notebook.winfo_width()
+            h = self.notebook.winfo_height()
+
+            shot = ImageGrab.grab(bbox=(x0, y0, x0 + w, y0 + h))
+            shot_2x = shot.resize((w * 2, h * 2), Image.LANCZOS)
+            shot_2x.save(path)
+            messagebox.showinfo("完成", f"座位表截圖已儲存(放大兩倍，{w * 2} x {h * 2})：\n{path}")
+        except Exception as e:
+            messagebox.showerror("截圖失敗", str(e))
+
+    def export_roll_word_report(self):
+        """把「骰座位範圍」勾選的年級、每個年級 6 個教室的座位表各截一張圖，
+        一張圖一頁(橫向)貼進 Word 文件，方便直接列印。例如勾了七、八年級，
+        就是 2 x 6 = 12 間教室、12 頁。"""
+        if ImageGrab is None or Image is None:
+            messagebox.showerror(
+                "缺少套件",
+                "這個功能需要 Pillow 套件，請先執行：pip install Pillow",
+            )
+            return
+        if docx is None:
+            messagebox.showerror(
+                "缺少套件",
+                "匯出 Word 需要 python-docx 套件，請先執行：pip install python-docx",
+            )
+            return
+
+        grades = self.selected_grades()
+        if not grades:
+            messagebox.showwarning("沒有勾選年級", "請先在右上角「骰座位範圍」至少勾選一個年級。")
+            return
+
+        path = filedialog.asksaveasfilename(
+            title="匯出座位表 Word 文件", defaultextension=".docx",
+            initialfile="座位表.docx", filetypes=[("Word 文件", "*.docx")],
+        )
+        if not path:
+            return
+
+        original_tab = self.notebook.index(self.notebook.select())
+        tmp_dir = tempfile.mkdtemp(prefix="seat_word_")
+        try:
+            self.root.lift()
+            self.root.focus_force()
+
+            # 截圖：依序切到每個勾選的年級分頁(切頁後要讓畫面先畫完才能截到正確內容)，
+            # 把該年級 6 間教室各自的座位表範圍截下來，個別存成暫存 PNG。
+            shots = []  # [(標題文字, 圖片路徑), ...]
+            self.print_mode = True
+            for g in grades:
+                self.refresh_grade(g)
+            for g in grades:
+                self.notebook.select(g)
+                self.root.update()
+                self.root.update_idletasks()
+                grade_name = self.grade_labels[g].get()
+                for c in range(CLASS_COUNT):
+                    block = self.classes[g][c]
+                    x0 = block.frame.winfo_rootx()
+                    y0 = block.frame.winfo_rooty()
+                    w = block.frame.winfo_width()
+                    h = block.frame.winfo_height()
+                    shot = ImageGrab.grab(bbox=(x0, y0, x0 + w, y0 + h))
+                    shot = shot.resize((w * 2, h * 2), Image.LANCZOS)
+                    img_path = os.path.join(tmp_dir, f"{g}_{c}.png")
+                    shot.save(img_path)
+                    shots.append((f"{grade_name} {block.class_label_text}　座位表", img_path, w, h))
+
+            self._end_print_mode()
+            self.notebook.select(original_tab)
+
+            # 組 Word：整份文件用同一個 section，設成橫向，每張圖後面插分頁，
+            # 這樣每張座位表就會自己獨立一頁、方向都是橫的。
+            doc = docx.Document()
+            section = doc.sections[0]
+            section.orientation = WD_ORIENT.LANDSCAPE
+            section.page_width, section.page_height = section.page_height, section.page_width
+            margin = Mm(12)
+            section.top_margin = margin
+            section.bottom_margin = margin
+            section.left_margin = margin
+            section.right_margin = margin
+            usable_width = section.page_width - section.left_margin - section.right_margin
+
+            # 圖片直接佔滿一頁、不另外加標題文字列，避免文字跟圖片分開變成
+            # 多一頁(標題獨自一頁、圖片被擠到下一頁)。班級／年級資訊已經畫
+            # 在截圖裡面(座位表上方本來就有「七年忠班講台」等字樣)。
+            usable_height = section.page_height - section.top_margin - section.bottom_margin
+            for i, (_title, img_path, w, h) in enumerate(shots):
+                if i > 0:
+                    doc.add_page_break()
+                pic_width = usable_width
+                if h > 0 and (pic_width * h / w) > usable_height:
+                    # 圖片太高塞不進一頁時，改用限制高度來縮小，避免溢出到下一頁。
+                    pic_width = None
+                pic_paragraph = doc.add_paragraph()
+                pic_paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                run2 = pic_paragraph.add_run()
+                if pic_width is not None:
+                    run2.add_picture(img_path, width=pic_width)
+                else:
+                    run2.add_picture(img_path, height=usable_height)
+
+            doc.save(path)
+            messagebox.showinfo("完成", f"已把 {len(shots)} 間教室的座位表匯出到 Word 文件：\n{path}")
+        except Exception as e:
+            self._end_print_mode()
+            self.notebook.select(original_tab)
+            messagebox.showerror("匯出失敗", str(e))
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def _end_print_mode(self):
+        if self.print_mode:
+            self.print_mode = False
+            self.refresh_all_grades()
+
+    # ---------------- 匯出座位表(Word 表格版) ----------------
+    # 跟截圖版不同：每間教室直接用 Word 表格排出來，字是 Word 裡真正的文字，
+    # 列印跟直接在 Word 打字一樣清楚，匯出後也能直接在 Word 修改。
+    TABLE_PAGE_W, TABLE_PAGE_H, TABLE_MARGIN = 297, 210, 12  # A4 橫向，單位 mm
+    TABLE_SEAT_MAX_W, TABLE_MIN_GAP = 40, 3                  # 座位最寬 / 直行間走道最窄(mm)
+    TABLE_TOP_ROW_H, TABLE_NAME_ROW_H = 8, 11                # 座位上排(班級字/座號) / 下排(姓名)高度(mm)
+
+    @staticmethod
+    def _docx_run(paragraph, text, size, bold=False, color=None):
+        run = paragraph.add_run(text)
+        run.font.size = Pt(size)
+        run.font.bold = bold
+        run.font.name = FONT_NAME
+        run._element.get_or_add_rPr().get_or_add_rFonts().set(qn("w:eastAsia"), FONT_NAME)
+        if color:
+            run.font.color.rgb = RGBColor.from_string(color)
+        return run
+
+    @staticmethod
+    def _docx_cell_borders(cell, top=False, left=False, bottom=False, right=False):
+        tc_pr = cell._tc.get_or_add_tcPr()
+        old = tc_pr.find(qn("w:tcBorders"))
+        if old is not None:
+            tc_pr.remove(old)
+        borders = OxmlElement("w:tcBorders")
+        for edge, on in (("top", top), ("left", left), ("bottom", bottom), ("right", right)):
+            el = OxmlElement(f"w:{edge}")
+            if on:
+                el.set(qn("w:val"), "single")
+                el.set(qn("w:sz"), "8")
+                el.set(qn("w:space"), "0")
+                el.set(qn("w:color"), "000000")
+            else:
+                el.set(qn("w:val"), "nil")
+            borders.append(el)
+        # Word 對 tcPr 子元素的順序很嚴格，要插在 shd/vAlign 等元素前面。
+        tc_pr.insert_element_before(
+            borders, "w:shd", "w:noWrap", "w:tcMar", "w:textDirection", "w:tcFitText",
+            "w:vAlign", "w:hideMark", "w:headers", "w:cellIns", "w:cellDel", "w:cellMerge", "w:tcPrChange",
+        )
+
+    @staticmethod
+    def _docx_cell_shading(cell, fill_hex):
+        tc_pr = cell._tc.get_or_add_tcPr()
+        shd = OxmlElement("w:shd")
+        shd.set(qn("w:val"), "clear")
+        shd.set(qn("w:color"), "auto")
+        shd.set(qn("w:fill"), fill_hex)
+        tc_pr.insert_element_before(
+            shd, "w:noWrap", "w:tcMar", "w:textDirection", "w:tcFitText",
+            "w:vAlign", "w:hideMark", "w:headers", "w:cellIns", "w:cellDel", "w:cellMerge", "w:tcPrChange",
+        )
+
+    def _docx_table(self, doc, widths_mm, row_heights_mm):
+        """建一個沒有框線、固定欄寬列高、置中的表格。"""
+        table = doc.add_table(rows=len(row_heights_mm), cols=len(widths_mm))
+        table.alignment = WD_TABLE_ALIGNMENT.CENTER
+        table.autofit = False
+        tbl_pr = table._tbl.tblPr
+        cell_mar = OxmlElement("w:tblCellMar")
+        for side in ("top", "left", "bottom", "right"):
+            el = OxmlElement(f"w:{side}")
+            el.set(qn("w:w"), "28")
+            el.set(qn("w:type"), "dxa")
+            cell_mar.append(el)
+        tbl_pr.insert_element_before(cell_mar, "w:tblLook", "w:tblCaption", "w:tblDescription", "w:tblPrChange")
+        for i, w in enumerate(widths_mm):
+            table.columns[i].width = Mm(w)
+        for r, h in enumerate(row_heights_mm):
+            row = table.rows[r]
+            row.height = Mm(h)
+            row.height_rule = WD_ROW_HEIGHT_RULE.EXACTLY
+            for i, cell in enumerate(row.cells):
+                cell.width = Mm(widths_mm[i])
+                cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
+                cell.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
+        return table
+
+    def _docx_spacer(self, doc, size_pt, page_break=False):
+        p = doc.add_paragraph()
+        p.paragraph_format.page_break_before = page_break
+        self._docx_run(p, "", size_pt)
+        p.paragraph_format.line_spacing = Pt(size_pt)
+        return p
+
+    def _add_room_table_page(self, doc, block, first_page):
+        usable_w = self.TABLE_PAGE_W - 2 * self.TABLE_MARGIN
+        # 開頭的小段落：不是第一頁就從新的一頁開始；同時把表格隔開，Word 才不會把相鄰表格黏成一個。
+        self._docx_spacer(doc, 1, page_break=not first_page)
+
+        label = block.class_label_text
+        if label.endswith("(可雙擊編輯)"):
+            label = label[: -len("(可雙擊編輯)")]
+        header = self._docx_table(doc, [50, usable_w - 100, 50], [9])
+        self._docx_run(header.cell(0, 1).paragraphs[0], label, 16, bold=True)
+        count_p = header.cell(0, 2).paragraphs[0]
+        count_p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+        self._docx_run(count_p, block.count_label.cget("text"), 11, bold=True, color="4B5563")
+
+        self._docx_spacer(doc, 4)
+        podium = self._docx_table(doc, [usable_w], [9])
+        self._docx_cell_shading(podium.cell(0, 0), "9CA3AF")
+        self._docx_run(podium.cell(0, 0).paragraphs[0], block.podium_label.cget("text"), 14, bold=True, color="FFFFFF")
+        self._docx_spacer(doc, 6)
+
+        def seat_info(r, col):
+            seat = block.seats[r * COLS + col]
+            student = self.student_of(seat["assigned"])
+            occupied = student is not None and student["name"].strip() != ""
+            return seat, student, occupied
+
+        def visible(r, col):
+            seat, _student, occupied = seat_info(r, col)
+            return occupied or seat["enabled"]
+
+        used_cols = [col for col in range(COLS) if any(visible(r, col) for r in range(ROWS))]
+        if not used_cols:
+            return
+        used_rows = [r for r in range(ROWS) if any(visible(r, col) for col in range(COLS))]
+        first, last = used_cols[0], used_cols[-1]
+        span = last - first + 1
+        n_rows = used_rows[-1] + 1  # 只把最後面整排沒東西的排拿掉，前面的排照樣保留
+
+        # 跟螢幕的列印模式一樣：左右整行沒東西的直行拿掉，剩下的直行平均散開、以講台為中心。
+        if span == 1:
+            seat_w, gap = self.TABLE_SEAT_MAX_W, 0
+        else:
+            seat_w = min((usable_w - self.TABLE_MIN_GAP * (span - 1)) / span, self.TABLE_SEAT_MAX_W)
+            gap = (usable_w - seat_w * span) / (span - 1)
+        widths, seat_col_index = [], []
+        for k in range(span):
+            seat_col_index.append(len(widths))
+            widths += [seat_w / 2, seat_w / 2]
+            if k < span - 1:
+                widths.append(gap)
+        heights = []
+        for _ in range(n_rows):
+            heights += [self.TABLE_TOP_ROW_H, self.TABLE_NAME_ROW_H]
+        table = self._docx_table(doc, widths, heights)
+
+        # 先把所有格子(含走道)的框線清掉，再一格一格畫座位。
+        for row in table.rows:
+            for cell in row.cells:
+                self._docx_cell_borders(cell)
+
+        highlight_intl = self.highlight_intl_var.get()
+        for r in range(n_rows):
+            for k, col in enumerate(range(first, last + 1)):
+                seat, student, occupied = seat_info(r, col)
+                ci = seat_col_index[k]
+                top_l, top_r = table.cell(2 * r, ci), table.cell(2 * r, ci + 1)
+                name_cell = table.cell(2 * r + 1, ci).merge(table.cell(2 * r + 1, ci + 1))
+                if occupied:
+                    self._docx_cell_borders(top_l, top=True, left=True, bottom=True, right=True)
+                    self._docx_cell_borders(top_r, top=True, left=True, bottom=True, right=True)
+                    self._docx_cell_borders(name_cell, top=True, left=True, bottom=True, right=True)
+                    a = seat["assigned"]
+                    self._docx_run(top_l.paragraphs[0], CLASS_CHARS[a["c"]], 12, bold=True)
+                    self._docx_run(top_r.paragraphs[0], f"{student['seatNo']:02d}", 12, bold=True)
+                    name = student["name"].strip()
+                    name_size = min(16, (seat_w - 2) / (max(len(name), 1) * 0.3528))
+                    self._docx_run(name_cell.paragraphs[0], name, round(name_size, 1), bold=True)
+                    if highlight_intl and student.get("is_international", False):
+                        for cell in (top_l, top_r, name_cell):
+                            self._docx_cell_shading(cell, INTL_HIGHLIGHT_BG.lstrip("#").upper())
+                elif seat["enabled"]:
+                    # 有勾選但沒人坐：只畫外框，裡面全白。
+                    self._docx_cell_borders(top_l, top=True, left=True)
+                    self._docx_cell_borders(top_r, top=True, right=True)
+                    self._docx_cell_borders(name_cell, left=True, bottom=True, right=True)
+
+    def export_word_table_report(self):
+        """「骰座位範圍」勾選的年級，每間教室一頁(A4 橫向)，用 Word 表格排出座位表。"""
+        if docx is None:
+            messagebox.showerror(
+                "缺少套件",
+                "匯出 Word 需要 python-docx 套件，請先執行：pip install python-docx",
+            )
+            return
+
+        grades = self.selected_grades()
+        if not grades:
+            messagebox.showwarning("沒有勾選年級", "請先在右上角「骰座位範圍」至少勾選一個年級。")
+            return
+
+        path = filedialog.asksaveasfilename(
+            title="匯出座位表 Word 文件(表格版)", defaultextension=".docx",
+            initialfile="座位表_表格版.docx", filetypes=[("Word 文件", "*.docx")],
+        )
+        if not path:
+            return
+
+        try:
+            doc = docx.Document()
+            section = doc.sections[0]
+            section.orientation = WD_ORIENT.LANDSCAPE
+            section.page_width, section.page_height = Mm(self.TABLE_PAGE_W), Mm(self.TABLE_PAGE_H)
+            for side in ("top_margin", "bottom_margin", "left_margin", "right_margin"):
+                setattr(section, side, Mm(self.TABLE_MARGIN))
+            normal = doc.styles["Normal"]
+            normal.font.name = FONT_NAME
+            normal.element.get_or_add_rPr().get_or_add_rFonts().set(qn("w:eastAsia"), FONT_NAME)
+            normal.paragraph_format.space_before = Pt(0)
+            normal.paragraph_format.space_after = Pt(0)
+            normal.paragraph_format.line_spacing = 1.0
+
+            first_page = True
+            for g in grades:
+                for c in range(CLASS_COUNT):
+                    self._add_room_table_page(doc, self.classes[g][c], first_page)
+                    first_page = False
+            self._docx_spacer(doc, 1)
+
+            doc.save(path)
+            messagebox.showinfo(
+                "完成", f"已把 {len(grades) * CLASS_COUNT} 間教室的座位表(表格版)匯出到 Word 文件：\n{path}",
+            )
+        except Exception as e:
+            messagebox.showerror("匯出失敗", str(e))
+
+    def export_personal_rules_excel(self):
+        """把學生名單與個人規則(留在原班／獨立考場／不與特定人士同考場)匯出成 Excel，
+        涵蓋 3 個年級、6 班、所有已填姓名的學生。"""
+        if openpyxl is None:
+            messagebox.showerror(
+                "缺少套件",
+                "匯出 Excel 需要 openpyxl 套件，請先執行：pip install openpyxl",
+            )
+            return
+
+        path = filedialog.asksaveasfilename(
+            title="匯出學生規則表", defaultextension=".xlsx",
+            initialfile="學生規則表.xlsx", filetypes=[("Excel 檔案", "*.xlsx")],
+        )
+        if not path:
+            return
+
+        try:
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.title = "學生規則表"
+            ws.append([
+                "年級(2碼)", "班級(2碼)", "座號(2碼)", "姓名",
+                "留在原班", "獨立考場", "不與特定人士同考場", "國際組",
+            ])
+
+            row_count = 0
+            for g in range(GRADE_COUNT):
+                grade_num = GRADE_NUMBERS[g]
+                for c in range(CLASS_COUNT):
+                    for student in self.classes[g][c].roster:
+                        if not student["name"].strip():
+                            continue
+                        ws.append([
+                            f"{grade_num:02d}",
+                            f"{c + 1:02d}",
+                            f"{student['seatNo']:02d}",
+                            student["name"],
+                            "V" if student.get("stay_home") else "",
+                            "V" if student.get("separate_room") else "",
+                            "、".join(student.get("avoid_with", [])),
+                            "V" if student.get("is_international") else "",
+                        ])
+                        row_count += 1
+
+            if row_count == 0:
+                messagebox.showwarning("沒有資料", "目前所有班級的名單都是空的，沒有東西可以匯出。")
+                return
+
+            wb.save(path)
+            messagebox.showinfo("完成", f"已匯出 {row_count} 位學生的規則資料：\n{path}")
+        except Exception as e:
+            messagebox.showerror("匯出失敗", str(e))
+
+    # 匯出骰完教室名單用的資料夾裡，三份備份固定用這些檔名，載回時才找得到。
+    ROLL_BACKUP_SEAT_FILE = "座位表.json"
+    ROLL_BACKUP_RULE_FILE = "學生個人規則表.json"
+    ROLL_BACKUP_ROOM_FILE = "教室規則表.json"
+    ROLL_RESULT_FILE = "骰完教室名單.xlsx"
+
+    def _build_roll_result_rows(self):
+        """依照 忠孝仁愛信義 的順序、每間教室照 READING_ORDER(直行優先，最左上
+        第1個、往下第2個)讀座位，整理成要寫進 Excel 的資料列。只包含「骰座位
+        範圍」有勾選的年級。"""
+        gender_code = {"男": 1, "女": 2}
+        rows = []
+        for g in self.selected_grades():
+            grade_num = GRADE_NUMBERS[g]
+            for c in range(CLASS_COUNT):
+                block = self.classes[g][c]
+                exam_room = f"{grade_num}{c + 1:02d}"  # 例如七年忠班教室 -> 701
+                exam_seq = 0
+                for i in READING_ORDER:
+                    assigned = block.seats[i]["assigned"]
+                    if assigned is None:
+                        continue
+                    exam_seq += 1
+                    student = self.classes[assigned["g"]][assigned["c"]].roster[assigned["idx"]]
+                    rows.append([
+                        f"{grade_num:02d}",
+                        f"{assigned['c'] + 1:02d}",
+                        f"{student['seatNo']:02d}",
+                        gender_code.get(student.get("gender", ""), ""),
+                        student["name"],
+                        exam_room,
+                        f"{exam_seq:02d}",
+                    ])
+        return rows
+
+    def export_roll_result_excel(self):
+        """把骰完教室的結果匯出成一個資料夾：裡面有 Excel 名單(年級/班級/座號/
+        性別/姓名是學生原本的身分，試場/試場編號是這次骰完分配到的教室和教室內
+        第幾個位置)，同時備份當時用的座位表／學生個人規則表／教室規則表，方便之後
+        用「載回骰完教室名單」整套還原。"""
+        if openpyxl is None:
+            messagebox.showerror(
+                "缺少套件",
+                "匯出 Excel 需要 openpyxl 套件，請先執行：pip install openpyxl",
+            )
+            return
+
+        rows = self._build_roll_result_rows()
+        if not rows:
+            messagebox.showwarning(
+                "還沒有骰座位結果",
+                "「骰座位範圍」勾選的年級都還沒有排定學生座位，請先按「🎲 開始骰全部教室」再匯出。",
+            )
+            return
+
+        parent_dir = filedialog.askdirectory(title="選擇要存放「骰完教室名單」資料夾的位置")
+        if not parent_dir:
+            return
+
+        timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        folder = os.path.join(parent_dir, f"骰完教室名單_{timestamp}")
+        try:
+            os.makedirs(folder, exist_ok=False)
+
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.title = "骰完教室名單"
+            ws.append(["年級(2碼)", "班級(2碼)", "座號(2碼)", "性別(1:男,2:女)", "姓名", "試場", "試場編號"])
+            for row in rows:
+                ws.append(row)
+
+            ws_label = wb.create_sheet("試場名稱")
+            ws_label.append(["年級", "班級", "試場", "可編輯顯示名稱"])
+            for g in self.selected_grades():
+                grade_num = GRADE_NUMBERS[g]
+                for c in range(CLASS_COUNT):
+                    ws_label.append([
+                        self.grade_labels[g].get(),
+                        f"{CLASS_CHARS[c]}班",
+                        f"{grade_num}{c + 1:02d}",
+                        self.classes[g][c].class_label_text,
+                    ])
+
+            wb.save(os.path.join(folder, self.ROLL_RESULT_FILE))
+
+            with open(os.path.join(folder, self.ROLL_BACKUP_SEAT_FILE), "w", encoding="utf-8") as f:
+                json.dump(self._build_seat_table_data(), f, ensure_ascii=False, indent=2)
+            with open(os.path.join(folder, self.ROLL_BACKUP_RULE_FILE), "w", encoding="utf-8") as f:
+                json.dump(self._build_rule_table_data(), f, ensure_ascii=False, indent=2)
+            with open(os.path.join(folder, self.ROLL_BACKUP_ROOM_FILE), "w", encoding="utf-8") as f:
+                json.dump(self._build_room_config_data(), f, ensure_ascii=False, indent=2)
+
+            messagebox.showinfo(
+                "完成",
+                f"已匯出 {len(rows)} 筆學生座位資料，並備份當時的座位表／學生個人規則表／教室規則表：\n{folder}",
+            )
+        except Exception as e:
+            messagebox.showerror("匯出失敗", str(e))
+
+    def load_roll_result_folder(self):
+        """載回「匯出骰完教室名單」產生的資料夾：選那份 Excel，會自動從同一個
+        資料夾找回當初一起備份的座位表／學生個人規則表／教室規則表並整套還原。"""
+        path = filedialog.askopenfilename(
+            title="選擇要載回的「骰完教室名單.xlsx」", filetypes=[("Excel 檔案", "*.xlsx")],
+        )
+        if not path:
+            return
+
+        folder = os.path.dirname(path)
+        restored, missing = [], []
+        try:
+            seat_path = os.path.join(folder, self.ROLL_BACKUP_SEAT_FILE)
+            if os.path.exists(seat_path):
+                with open(seat_path, "r", encoding="utf-8") as f:
+                    self._apply_seat_table_data(json.load(f))
+                restored.append("座位表")
+            else:
+                missing.append("座位表")
+
+            rule_path = os.path.join(folder, self.ROLL_BACKUP_RULE_FILE)
+            if os.path.exists(rule_path):
+                with open(rule_path, "r", encoding="utf-8") as f:
+                    self._apply_rule_table_data(json.load(f))
+                restored.append("學生個人規則表")
+            else:
+                missing.append("學生個人規則表")
+
+            room_path = os.path.join(folder, self.ROLL_BACKUP_ROOM_FILE)
+            if os.path.exists(room_path):
+                with open(room_path, "r", encoding="utf-8") as f:
+                    self._apply_room_config_data(json.load(f))
+                restored.append("教室規則表")
+            else:
+                missing.append("教室規則表")
+
+            msg = f"已從資料夾載回：{folder}\n還原了：{'、'.join(restored) if restored else '(無)'}"
+            if missing:
+                msg += f"\n這個資料夾裡找不到：{'、'.join(missing)}(可能被移動或刪除了)"
+            messagebox.showinfo("載回完成", msg)
+        except Exception as e:
+            messagebox.showerror("載回失敗", str(e))
+
+    # ---------------- 教室規則表(混班設定)存取 ----------------
+    def save_room_config_table(self):
+        path = filedialog.asksaveasfilename(
+            title="存出教室規則表", defaultextension=".json",
+            initialfile="教室規則表.json", filetypes=[("JSON 檔案", "*.json")],
+        )
+        if not path:
+            return
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(self._build_room_config_data(), f, ensure_ascii=False, indent=2)
+        messagebox.showinfo("完成", f"教室規則表已存出：\n{path}")
+
+    def load_room_config_table(self):
+        path = filedialog.askopenfilename(title="載入教室規則表", filetypes=[("JSON 檔案", "*.json")])
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            self._apply_room_config_data(data)
+            messagebox.showinfo("完成", f"教室規則表已載入：\n{path}")
+        except Exception as e:
+            messagebox.showerror("載入失敗", str(e))
+
+    # ---------------- 全部教室一起骰 ----------------
+    def selected_grades(self):
+        """目前「骰座位範圍」勾選的年級索引列表，骰座位、匯出 Word 都共用這個範圍。"""
+        return [g for g in range(GRADE_COUNT) if self.grade_roll_vars[g].get()]
+
+    def roll_all_clicked(self):
+        grades = self.selected_grades()
+        if not grades:
+            messagebox.showwarning("沒有勾選年級", "請先在右上角「骰座位範圍」至少勾選一個年級。")
+            return
+
+        # 沒勾選的年級這次不考：座位全部清空，匯出骰完教室名單時也就不會有這些年級。
+        for g in range(GRADE_COUNT):
+            if g not in grades:
+                for block in self.classes[g]:
+                    for s in block.seats:
+                        s["assigned"] = None
+                self.refresh_grade(g)
+
+        warnings = []
+        for g in grades:
+            warnings.extend(self._roll_grade(g))
+
+        grade_names = "、".join(self.grade_labels[g].get() for g in grades)
+        if warnings:
+            messagebox.showwarning("骰座位完成(有部分名額沒排到)", "\n".join(warnings))
+        else:
+            messagebox.showinfo("完成", f"已依照教室用規則表，把 {grade_names} 的學生骰進教室了。")
+
+    def _solve_group_targets(self, rooms, mixed_rooms, capacity, sizes, iterations=40):
+        """算出每間教室該留多少座位給它的兩個來源班。
+
+        注意：教室的座位總數通常遠多於實際學生數(例如 2 間 64 人的教室只要
+        坐 40 人)，所以不能像標準的「迭代比例調整」那樣每一輪都硬把每間
+        教室的座位總數也校正成跟座位數相等，那樣會因為「班級人數總和」跟
+        「教室座位總和」兩個目標對不上而不斷互相拉扯，最後可能收斂成「全部
+        學生擠進同一間教室、另一間完全空著」這種荒謬結果。改成：班級人數
+        這邊每輪都校正成剛好等於實際人數(等式)；教室座位這邊只有「超過」
+        座位數時才往下縮(不等式)，座位有剩就讓它空著，不會硬塞滿。
+
+        起始值是「每班平均分到它要去的每一間教室」(不是照教室容量比例)，
+        只有某間教室真的坐不下時，才會把多出來的人往配對教室推，所以座位
+        夠的時候同一班學生會平均分在兩間教室，不會集中在其中一間。
+        """
+        contributors = {}
+        for r in rooms:
+            s1, s2, _mode = mixed_rooms[r]
+            for s in (s1, s2):
+                keys = contributors.setdefault(s, [])
+                if (r, s) not in keys:
+                    keys.append((r, s))
+
+        targets = {}
+        for s, keys in contributors.items():
+            for key in keys:
+                targets[key] = sizes[s] / len(keys)
+
+        for _ in range(iterations):
+            allocated = {c: 0.0 for c in sizes}
+            for (_r, s), v in targets.items():
+                allocated[s] += v
+            for c, want in sizes.items():
+                if allocated.get(c, 0) > 1e-9:
+                    factor = want / allocated[c]
+                    for key in contributors.get(c, []):
+                        targets[key] *= factor
+            for r in rooms:
+                s1, s2, _mode = mixed_rooms[r]
+                total = targets[(r, s1)] + targets[(r, s2)]
+                cap = capacity[r]
+                if total > cap and total > 1e-9:
+                    factor = cap / total
+                    targets[(r, s1)] *= factor
+                    targets[(r, s2)] *= factor
+
+        return targets
+
+    def _roll_grade(self, g):
+        """依照教室用規則表，把這個年級 6 班的學生一次分配進對應的教室座位。
+
+        因為同一個班級的學生可能同時被兩間不同教室當作來源(例如孝班學生
+        分別被忠班教室跟仁班教室取用)，所以不能讓每間教室各自獨立抽籤，
+        而是要先把每班「有填姓名」的學生洗牌成一份名單，再依序從對應名單
+        裡領取，確保同一個學生不會被分配到兩個地方。
+
+        每間教室實際可用座位數(載入座位表後可能不是 64)、每班實際學生數
+        也都不一定一樣多，所以「一間教室該留多少座位給某個來源班」改用
+        _solve_group_targets 統一算好目標值，而不是簡單對半分或依照處理
+        順序貪心領取，才不會發生「明明整組座位數夠，卻因為分配不均而有
+        學生被排不進教室」的狀況。
+
+        個人規則：
+          獨立考場 的學生(以及廠商考模式下的國際組學生)從一開始就不會進入
+          名單池(rollable_indices 已排除)。
+          留在原班 的學生拆成獨立的 home_only 池，只能在「自己班級的教室」
+          被領取；其他(flexible)學生才可以被配對教室領走。
+          不與特定人士同考場 在全部分配完後統一檢查、嘗試換座解決。
+        """
+        classes = self.classes[g]
+        intl_school_mode = self.intl_mode_var.get() == INTL_MODE_SCHOOL
+
+        # 國際組學生(intl_pool)在校內考模式下整批抽離出一般名單池，無條件只能
+        # 排進自己班級的教室(跟 stay_home 一樣)，而且要排在那間教室最後面的
+        # 位置，所以連「可不可以被配對教室領走」都不適用，獨立處理。
+        pools = {}
+        intl_pool = {}
+        for c in range(CLASS_COUNT):
+            home_only, flexible, intl_list = [], [], []
+            for i in classes[c].rollable_indices():
+                student = classes[c].roster[i]
+                if intl_school_mode and student.get("is_international", False):
+                    intl_list.append(i)
+                elif student.get("stay_home", False):
+                    home_only.append(i)
+                else:
+                    flexible.append(i)
+            random.shuffle(home_only)
+            random.shuffle(flexible)
+            random.shuffle(intl_list)
+            pools[c] = {"home_only": home_only, "flexible": flexible}
+            intl_pool[c] = intl_list
+        cursors = {c: {"home": 0, "flex": 0} for c in range(CLASS_COUNT)}
+
+        def take(c, n, home_slot):
+            cur = cursors[c]
+            pool = pools[c]
+            taken = []
+            if home_slot:
+                while len(taken) < n and cur["home"] < len(pool["home_only"]):
+                    taken.append(pool["home_only"][cur["home"]])
+                    cur["home"] += 1
+            while len(taken) < n and cur["flex"] < len(pool["flexible"]):
+                taken.append(pool["flexible"][cur["flex"]])
+                cur["flex"] += 1
+            return taken
+
+        def remaining(c):
+            cur = cursors[c]
+            pool = pools[c]
+            return (len(pool["home_only"]) - cur["home"]) + (len(pool["flexible"]) - cur["flex"])
+
+        def remaining_home(c):
+            return len(pools[c]["home_only"]) - cursors[c]["home"]
+
+        def remaining_flex(c):
+            return len(pools[c]["flexible"]) - cursors[c]["flex"]
+
+        for block in classes:
+            for s in block.seats:
+                s["assigned"] = None
+
+        # 決定每間教室的來源設定(混班、或單一來源)，純讀取 room_configs、不做
+        # 任何實際排位動作，好讓後面算「國際組保留座位」時可以先估出每間教室
+        # 大概會坐進多少一般學生。
+        mixed_rooms = {}
+        single_source = {}
+        for c in range(CLASS_COUNT):
+            cfg = self.room_configs[(g, c)]
+            if cfg["enabled"] and cfg["source_a"] is not None and cfg["source_b"] is not None:
+                mixed_rooms[c] = (cfg["source_a"], cfg["source_b"], cfg["mode"])
+            elif cfg["enabled"] and (cfg["source_a"] is not None or cfg["source_b"] is not None):
+                single_source[c] = cfg["source_a"] if cfg["source_a"] is not None else cfg["source_b"]
+            else:
+                single_source[c] = c
+
+        parent = {c: c for c in range(CLASS_COUNT)}
+
+        def find(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        def union(a, b):
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                parent[ra] = rb
+
+        for r, (s1, s2, _mode) in mixed_rooms.items():
+            union(r, s1)
+            union(r, s2)
+
+        group_rooms = {}
+        for r in mixed_rooms:
+            group_rooms.setdefault(find(r), set()).add(r)
+
+        # 每間教室幫自己班級的國際組學生(intl_pool[c])保留「試場編號最後面」
+        # 的座位：照 READING_ORDER(直行優先)取這間教室已勾選座位裡排最後的
+        # 幾格。一般學生完全不能坐這些格子，所以不管一般學生坐哪、中間有沒有
+        # 空位，國際組學生的試場編號一定接在所有一般學生後面。例如教室勾了 45
+        # 個座位、國際組 6 人，國際組就是試場編號 40~45。
+        reserved_positions = {}
+        for c in range(CLASS_COUNT):
+            enabled_sorted = sorted(
+                (i for i, s in enumerate(classes[c].seats) if s["enabled"]),
+                key=lambda p: READING_ORDER_RANK[p],
+            )
+            k = min(len(intl_pool[c]), len(enabled_sorted))
+            reserved_positions[c] = set(enabled_sorted[len(enabled_sorted) - k:]) if k > 0 else set()
+
+        def positions_for(c, cols):
+            block = classes[c]
+            reserved = reserved_positions[c]
+            return [
+                r * COLS + col for r in range(ROWS) for col in cols
+                if block.seats[r * COLS + col]["enabled"] and (r * COLS + col) not in reserved
+            ]
+
+        def enabled_positions(c):
+            block = classes[c]
+            reserved = reserved_positions[c]
+            return [i for i, s in enumerate(block.seats) if s["enabled"] and i not in reserved]
+
+        def fill_room_single(c, src_class):
+            block = classes[c]
+            positions = enabled_positions(c)
+            random.shuffle(positions)
+            taken = take(src_class, len(positions), home_slot=(src_class == c))
+            for pos, ridx in zip(positions, taken):
+                block.seats[pos]["assigned"] = {"g": g, "c": src_class, "idx": ridx}
+
+        def fill_room_split(c, s1, s2, mode, target1, target2):
+            # s1 固定是 c 自己班(來源1)，s2 是配對班(來源2)；s1 在這間教室是
+            # 「home slot」，可以領 home_only 的學生，s2 不行(它的 home slot
+            # 是它自己那間教室)。
+            block = classes[c]
+            if mode == "column":
+                # 兩班學生交叉放在不同直行(防作弊用)：單數行給 s1、雙數行給 s2，
+                # 每次隨機決定哪一班拿單數行，座位數不會死板地照目標比例硬湊。
+                # 如果某一班的人數真的不夠填滿它分到的那幾行，剩下的空位會在
+                # 後面的收尾步驟(找還空著、配得上的座位)補上另一班的學生。
+                even_cols = [i for i in range(COLS) if i % 2 == 0]
+                odd_cols = [i for i in range(COLS) if i % 2 == 1]
+                if random.random() < 0.5:
+                    cols1, cols2 = even_cols, odd_cols
+                else:
+                    cols1, cols2 = odd_cols, even_cols
+                pos1, pos2 = positions_for(c, cols1), positions_for(c, cols2)
+                # 每班只坐到目標人數就好，不能把分到的直行全部坐滿：不然先處理的
+                # 教室會把某班學生幾乎領光，配對教室只剩幾個人，同一班就集中在
+                # 一間教室。positions_for 是一排一排橫著列出來的，取前面幾個等於
+                # 從前排開始、平均分散到這班的每個直行。
+                pos1 = pos1[:max(0, min(len(pos1), round(target1)))]
+                pos2 = pos2[:max(0, min(len(pos2), round(target2)))]
+            else:
+                # 注意：這裡兩班的名額都要各自照 target 上限分配，不能把 s1
+                # 分完之後「剩下的座位全部」都給 s2，不然座位數遠大於學生數
+                # 時(教室通常比實際人數多)，s2 會在這間教室就把名額領光，
+                # 另一間配對教室反而分不到人。
+                positions = enabled_positions(c)
+                random.shuffle(positions)
+                n1 = max(0, min(len(positions), round(target1)))
+                n2 = max(0, min(len(positions) - n1, round(target2)))
+                pos1, pos2 = positions[:n1], positions[n1:n1 + n2]
+
+            random.shuffle(pos1)
+            random.shuffle(pos2)
+            for src_class, positions, home_slot in ((s1, pos1, True), (s2, pos2, False)):
+                taken = take(src_class, len(positions), home_slot)
+                for pos, ridx in zip(positions, taken):
+                    block.seats[pos]["assigned"] = {"g": g, "c": src_class, "idx": ridx}
+
+        # 第一步：沒有啟用混班的教室，直接用自己班級(或唯一來源班)的學生填滿
+        # 自己的座位(mixed_rooms/single_source 已經在前面決定好了)。
+        for c, src in single_source.items():
+            fill_room_single(c, src)
+
+        # 第二步：有混班的教室依照「誰跟誰互相牽連」分組統一計算，容量要扣掉
+        # 國際組保留座位，一般學生才不會被分配到比實際可坐還多的名額。
+        capacity = {
+            c: sum(1 for s in classes[c].seats if s["enabled"]) - len(reserved_positions[c])
+            for c in range(CLASS_COUNT)
+        }
+
+        for rooms_in_group in group_rooms.values():
+            members = set(rooms_in_group)
+            for r in rooms_in_group:
+                s1, s2, _mode = mixed_rooms[r]
+                members.update((s1, s2))
+            sizes = {c: remaining(c) for c in members}
+
+            targets = self._solve_group_targets(list(rooms_in_group), mixed_rooms, capacity, sizes)
+
+            for r in rooms_in_group:
+                s1, s2, mode = mixed_rooms[r]
+                fill_room_split(r, s1, s2, mode, targets[(r, s1)], targets[(r, s2)])
+
+        # 收尾：四捨五入(尤其是整行分班只能用整行為單位湊)難免會有一兩位學生
+        # 剛好沒分配到，但同一組的教室可能還留有空位，這裡把還沒排到的學生
+        # 補進還空著的座位，盡量補到滿。留在原班的學生只能補自己班級的教室，
+        # 其餘(flexible)學生才可以補進配對教室。
+        valid_rooms_for_class = {c: [] for c in range(CLASS_COUNT)}
+        for r, (s1, s2, _mode) in mixed_rooms.items():
+            valid_rooms_for_class[s1].append(r)
+            valid_rooms_for_class[s2].append(r)
+        for c in range(CLASS_COUNT):
+            if c not in mixed_rooms:
+                cfg = self.room_configs[(g, c)]
+                if cfg["enabled"] and cfg["source_a"] is not None:
+                    valid_rooms_for_class[cfg["source_a"]].append(c)
+                elif cfg["enabled"] and cfg["source_b"] is not None:
+                    valid_rooms_for_class[cfg["source_b"]].append(c)
+                else:
+                    valid_rooms_for_class[c].append(c)
+
+        def fill_empty(c, n, rooms):
+            filled = 0
+            for r in rooms:
+                if filled >= n:
+                    break
+                block = classes[r]
+                reserved = reserved_positions[r]
+                empty_positions = [
+                    i for i, s in enumerate(block.seats)
+                    if s["enabled"] and s["assigned"] is None and i not in reserved
+                ]
+                random.shuffle(empty_positions)
+                take_n = min(n - filled, len(empty_positions))
+                taken = take(c, take_n, home_slot=(r == c))
+                for pos, ridx in zip(empty_positions, taken):
+                    block.seats[pos]["assigned"] = {"g": g, "c": c, "idx": ridx}
+                filled += len(taken)
+            return filled
+
+        for c in range(CLASS_COUNT):
+            need_home = remaining_home(c)
+            if need_home > 0:
+                fill_empty(c, need_home, [c])  # 留在原班只能補自己教室
+            need_flex = remaining_flex(c)
+            if need_flex > 0:
+                fill_empty(c, need_flex, valid_rooms_for_class[c])
+
+        # 國際組學生最後才排：每個人保留的座位(reserved_positions)就是這間教室
+        # 試場編號排最後面的那幾格，所以不管誰先排完一般學生，國際組學生的
+        # 試場編號一定會接在一般學生後面，符合「先排完一般學生、再排他們」的規則。
+        for c in range(CLASS_COUNT):
+            if not intl_pool[c]:
+                continue
+            block = classes[c]
+            reserved_list = list(reserved_positions[c])
+            random.shuffle(reserved_list)
+            for pos, ridx in zip(reserved_list, intl_pool[c]):
+                block.seats[pos]["assigned"] = {"g": g, "c": c, "idx": ridx}
+
+        shortages = []
+        for c in range(CLASS_COUNT):
+            leftover = remaining(c)
+            if leftover > 0:
+                shortages.append(
+                    f"{self.grade_labels[g].get()}{CLASS_CHARS[c]}班還有 {leftover} 位學生這次沒有被排進任何教室"
+                    "(表示分配到的教室座位不夠，可考慮用「自動選擇對應」重新分組，或增加勾選的座位)"
+                )
+            intl_leftover = len(intl_pool[c]) - len(reserved_positions[c])
+            if intl_leftover > 0:
+                shortages.append(
+                    f"{self.grade_labels[g].get()}{CLASS_CHARS[c]}班還有 {intl_leftover} 位國際組學生"
+                    "沒有被排進教室(表示這間教室座位不夠留給國際組，可考慮增加勾選的座位)"
+                )
+
+        shortages.extend(self._resolve_avoid_conflicts(g))
+
+        # 人數比座位少時，空位只能在每一直行的最後面：每個直行各自把有坐人的
+        # 往前(講台方向)補齊、保持原本的前後順序，空位自然就集中到直行尾端。
+        # 學生不會換到別的直行，所以整行分班的直行配置不受影響；國際組學生本來
+        # 就在試場編號最後面，同一直行內往前補也不會跑到一般學生前面。
+        for block in classes:
+            for col in range(COLS):
+                column_positions = [
+                    r * COLS + col for r in range(ROWS) if block.seats[r * COLS + col]["enabled"]
+                ]
+                occupants = [
+                    block.seats[p]["assigned"] for p in column_positions
+                    if block.seats[p]["assigned"] is not None
+                ]
+                for n, p in enumerate(column_positions):
+                    block.seats[p]["assigned"] = occupants[n] if n < len(occupants) else None
+
+        self.refresh_grade(g)
+        return shortages
+
+    # ---------------- 不與特定人士同考場 ----------------
+    @staticmethod
+    def _parse_exam_code(code):
+        """把「70101」這種 5 碼代號拆成 (年級索引, 班級索引, 名冊索引)。"""
+        code = str(code).strip()
+        if len(code) != 5 or not code.isdigit():
+            return None
+        grade_num, class_code, seat_no = int(code[0]), int(code[1:3]), int(code[3:5])
+        grade_idx, class_idx = grade_num - 7, class_code - 1
+        if not (0 <= grade_idx < GRADE_COUNT and 0 <= class_idx < CLASS_COUNT and 1 <= seat_no <= TOTAL):
+            return None
+        return (grade_idx, class_idx, seat_no - 1)
+
+    def _resolve_avoid_conflicts(self, g):
+        """骰完之後檢查「不與特定人士同考場」有沒有被違反；能跟配對教室裡的
+        其他人互換座位化解的就直接換，換不了的回傳警告文字讓老師自己調整。"""
+        classes = self.classes[g]
+        intl_school_mode = self.intl_mode_var.get() == INTL_MODE_SCHOOL
+
+        location = {}
+        for room_c in range(CLASS_COUNT):
+            for pos, seat in enumerate(classes[room_c].seats):
+                a = seat["assigned"]
+                if a is not None:
+                    location[(a["g"], a["c"], a["idx"])] = (room_c, pos)
+
+        def student_at(key):
+            gi, ci, idx = key
+            return self.classes[gi][ci].roster[idx]
+
+        def has_conflict(key, room_c):
+            """key 這個學生如果坐在 room_c，會不會跟自己 avoid_with 名單裡的人同教室，
+            或是變成別人 avoid_with 名單裡不想見到的人。"""
+            student = student_at(key)
+            for code in student.get("avoid_with", []):
+                target_key = self._parse_exam_code(code)
+                if target_key and target_key != key and target_key[0] == g:
+                    target_loc = location.get(target_key)
+                    if target_loc and target_loc[0] == room_c:
+                        return True
+            my_code = f"{GRADE_NUMBERS[key[0]]}{key[1] + 1:02d}{classes[key[1]].roster[key[2]]['seatNo']:02d}"
+            for other_key, (other_room, _pos) in location.items():
+                if other_room != room_c or other_key == key:
+                    continue
+                if my_code in student_at(other_key).get("avoid_with", []):
+                    return True
+            return False
+
+        warnings = []
+        for room_c in range(CLASS_COUNT):
+            block = classes[room_c]
+            for pos in range(TOTAL):
+                a = block.seats[pos]["assigned"]
+                if a is None:
+                    continue
+                key = (a["g"], a["c"], a["idx"])
+                if not has_conflict(key, room_c):
+                    continue
+
+                resolved = False
+                cfg = self.room_configs[(g, room_c)]
+                # 國際組學生(校內考模式)無條件只能坐在原班級教室最後面的位置，
+                # 不能被換去配對教室，所以這裡直接當成跟 stay_home 一樣不能換。
+                key_is_intl_home = intl_school_mode and student_at(key).get("is_international", False)
+                partner_room = (
+                    cfg["source_b"] if cfg["enabled"] and cfg["source_a"] == room_c and not key_is_intl_home
+                    else None
+                )
+                if partner_room is not None:
+                    partner_block = classes[partner_room]
+                    candidates = [
+                        p for p in range(TOTAL)
+                        if partner_block.seats[p]["enabled"] and partner_block.seats[p]["assigned"] is not None
+                    ]
+                    random.shuffle(candidates)
+                    for cand_pos in candidates:
+                        cand_a = partner_block.seats[cand_pos]["assigned"]
+                        cand_key = (cand_a["g"], cand_a["c"], cand_a["idx"])
+                        if student_at(cand_key).get("stay_home", False):
+                            continue
+                        if intl_school_mode and student_at(cand_key).get("is_international", False):
+                            continue
+                        if not has_conflict(key, partner_room) and not has_conflict(cand_key, room_c):
+                            block.seats[pos]["assigned"], partner_block.seats[cand_pos]["assigned"] = cand_a, a
+                            location[key] = (partner_room, cand_pos)
+                            location[cand_key] = (room_c, pos)
+                            resolved = True
+                            break
+
+                if not resolved:
+                    target_names = []
+                    for code in student_at(key).get("avoid_with", []):
+                        target_key = self._parse_exam_code(code)
+                        if target_key and target_key in location and location[target_key][0] == room_c:
+                            target_names.append(student_at(target_key)["name"])
+                    if target_names:
+                        warnings.append(
+                            f"{self.grade_labels[g].get()}{CLASS_CHARS[room_c]}班教室：{student_at(key)['name']} "
+                            f"跟不能同考場的 {'、'.join(target_names)} 仍在同一間教室，請手動調整。"
+                        )
+        return warnings
+
+
+def _enable_dpi_awareness():
+    """Windows 在螢幕縮放(例如 125%/150%)時，沒有宣告 DPI 感知的程式會被系統
+    用「虛擬座標」整個縮放顯示，這會讓 Tkinter 回報的 winfo_rootx/width 等
+    座標跟螢幕實際的物理像素對不起來。截圖功能(座位表截圖)就是用 winfo 座標
+    去告訴 ImageGrab 要抓哪個範圍，對不起來就會抓到旁邊的工具列、或是抓不滿
+    座位表——這就是之前「截到上方按鈕、座位區沒截完整」的原因。
+    在建立視窗之前先宣告這個程式是 DPI 感知的，就能讓兩邊座標系統一致。"""
+    if sys.platform != "win32":
+        return
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+def main():
+    _enable_dpi_awareness()
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

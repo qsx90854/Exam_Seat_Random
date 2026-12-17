@@ -1,0 +1,12 @@
+# 這個資料夾裡有很多含學生姓名的檔案(名單 Excel、骰完教室名單、座位表、規則表、截圖、
+# 發佈用的 exe 和壓縮檔)，檔名又不固定，逐一列出來忽略很容易漏掉。
+# 所以反過來：預設全部忽略，只有下面用 ! 開頭列出來的檔案才會進 git。
+# 以後新增程式檔，要在這裡多加一行 !檔名。
+/*
+
+!/.gitignore
+!/main.py
+!/requirements.txt
+!/build.bat
+!/ExamSeatRandom.spec
+!/CLAUDE.md
